@@ -76,6 +76,7 @@ import { discoverEnvironmentModels, installEnvironmentModels } from "./environme
 import activityExtension from "./extensions/activity.js"
 import idleGcExtension from "./extensions/adaptive-gc.js"
 import { createAdditionalSkillRootsExtension } from "./extensions/additional-skill-roots.js"
+import agentDirFlagExtension from "./extensions/agent-dir-flag.js"
 import { installAgentEndWillRetryPatch } from "./extensions/agent-end-will-retry.js"
 import agentsExtension from "./extensions/agents/index.js"
 import { WEB_TOOL_MANAGED_FACTORIES } from "./extensions/agents/manager/subagent-web-tools.js"
@@ -1002,6 +1003,9 @@ async function cliMain(): Promise<void> {
 				...(additionalSkillRoots.length > 0 && !IS_ACP_MODE
 					? [createAdditionalSkillRootsExtension(() => additionalSkillRoots)]
 					: []),
+				// Pure flag registration, no behavior — first so pi's own unknown-flag
+				// validation sees --agent-dir before any session work starts.
+				agentDirFlagExtension,
 				// First so its session_start handler syncs project trust onto the
 				// settings watcher before any other handler reads settings.
 				settingsTrustSyncExtension,
