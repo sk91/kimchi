@@ -34,6 +34,7 @@ const PRE_DISPATCH_VALUE_FLAG_SHORTS: Record<string, string | undefined> = {
 	name: "n",
 	"session-id": undefined,
 	"tui-mode": undefined,
+	"agent-dir": undefined,
 }
 
 const PRE_DISPATCH_VALUE_FLAGS = new Set(
@@ -262,6 +263,12 @@ export const CLI_OPTIONS: Record<string, CliOptionDef> = {
 		type: "string",
 		description: "TUI mode for this session (fullscreen or regular)",
 		placeholder: "<mode>",
+	},
+	"agent-dir": {
+		type: "string",
+		description:
+			"Override the agent dir (skills, agents, auth, settings) for this run (default: ~/.config/kimchi/harness)",
+		placeholder: "<path>",
 	},
 	verbose: {
 		type: "boolean",
