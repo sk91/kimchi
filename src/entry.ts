@@ -11,6 +11,7 @@ import { homedir } from "node:os"
 import { resolve } from "node:path"
 import { applyAgentDirEnv } from "./agent-dir.js"
 import { pickPackageDirForBinary, resolveValidatedAuxiliaryFilesDir } from "./auxiliary-files/resolver.js"
+import { findAgentDirFlag } from "./config/agent-dir.js"
 import { installProxyAgent } from "./http/proxy.js"
 import { installPasteInterceptor } from "./paste-interceptor.js"
 import { isProxyMode, runProxy } from "./ssh-proxy.js"
@@ -52,6 +53,11 @@ if (existsSync(oauthTemplateDir)) {
 }
 
 const inheritedPiAgentDir = process.env.PI_CODING_AGENT_DIR
+// `--agent-dir` is sugar for an explicit `KIMCHI_CODING_AGENT_DIR`: it wins over
+// an inherited value for this launch, then rides applyAgentDirEnv's contract
+// (tilde expansion, explicit-value propagation to child processes).
+const agentDirFlag = findAgentDirFlag(rawArgv)?.trim()
+if (agentDirFlag) process.env.KIMCHI_CODING_AGENT_DIR = agentDirFlag
 const agentDir = applyAgentDirEnv()
 if (inheritedPiAgentDir && !process.env.KIMCHI_ORIGINAL_PI_CODING_AGENT_DIR) {
 	process.env.KIMCHI_ORIGINAL_PI_CODING_AGENT_DIR = inheritedPiAgentDir
