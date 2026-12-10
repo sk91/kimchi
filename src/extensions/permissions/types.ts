@@ -11,7 +11,19 @@ export interface PermissionModeMeta {
 export type PermissionModeSource = "runtime" | "flag" | "env" | "config"
 
 /** Who or what set the runtime permission mode. */
-export type PermissionModeInitiatedBy = "user" | "ferment"
+export type PermissionModeInitiatedBy = "user" | "ferment" | "system"
+
+/** Named workspace scopes supplied by a trusted host to a worker. */
+export interface WorkerWorkspaceRoots {
+	/** Checkout that scopes command execution and consent-backed install paths. */
+	checkoutRoot: string
+	/**
+	 * Additional project-local roots, such as scratch, for ordinary classifier decisions.
+	 * Consent-backed install execution stays checkout-scoped and may use these roots
+	 * only for output redirects.
+	 */
+	outputRoots: readonly string[]
+}
 
 export type RuleBehavior = "allow" | "deny"
 
@@ -50,6 +62,8 @@ export interface ClassifierResult {
 	ok: boolean
 	/** Risk score from the classifier LLM. Undefined when the classifier was not called or failed. */
 	riskScore?: RiskScore
+	/** True only when a host-supplied explicit user approval covers this call. */
+	userApproved?: boolean
 	/** Bare model ID that produced a valid verdict; absent on classifier failure. */
 	usedModelId?: string
 	/** Bounded diagnostic category suitable for health events; never provider/model text. */

@@ -22,7 +22,7 @@ function createAssistantMessage(
 	return createAssistantEntry(content, { id: "msg-2", parentId: "msg-1", stopReason })
 }
 
-function createToolResultMessage(): MessageLikeSessionEntry {
+function createToolResultMessage(toolName = "read", isError = false): MessageLikeSessionEntry {
 	return {
 		type: "message" as const,
 		id: "msg-3",
@@ -32,8 +32,8 @@ function createToolResultMessage(): MessageLikeSessionEntry {
 			role: "toolResult" as const,
 			content: [{ type: "text", text: "result" }],
 			toolCallId: "tool-1",
-			toolName: "read",
-			isError: false,
+			toolName,
+			isError,
 			timestamp: Date.now(),
 		},
 	}
@@ -184,43 +184,22 @@ describe("classifyRunOutcome", () => {
 		expect(result).toEqual({ kind: "ok" })
 	})
 
-	it("accepts stopReason error because pi already exits 1", () => {
+	it.each(["error", "aborted", "length"] as const)("classifies assistant %s as failed", (stopReason) => {
+		const content: AssistantMessage["content"] = stopReason === "length" ? [{ type: "text", text: "partial" }] : []
 		const snapshot: RunOutcomeSnapshot = {
 			active: true,
 			inputSeen: false,
 			runSeen: true,
 			promptSeen: true,
 			aborted: false,
-			finalEntry: createAssistantMessage([], "error"),
+			finalEntry: createAssistantMessage(content, stopReason),
 		}
-		const result = classifyRunOutcome(snapshot)
-		expect(result).toEqual({ kind: "ok" })
-	})
 
-	it("accepts stopReason aborted because pi already exits 1", () => {
-		const snapshot: RunOutcomeSnapshot = {
-			active: true,
-			inputSeen: false,
-			runSeen: true,
-			promptSeen: true,
-			aborted: false,
-			finalEntry: createAssistantMessage([], "aborted"),
-		}
-		const result = classifyRunOutcome(snapshot)
-		expect(result).toEqual({ kind: "ok" })
-	})
-
-	it("accepts stopReason length with text because pi already exits 1", () => {
-		const snapshot: RunOutcomeSnapshot = {
-			active: true,
-			inputSeen: false,
-			runSeen: true,
-			promptSeen: true,
-			aborted: false,
-			finalEntry: createAssistantMessage([{ type: "text", text: "partial" }], "length"),
-		}
-		const result = classifyRunOutcome(snapshot)
-		expect(result).toEqual({ kind: "ok" })
+		const diagnostic =
+			stopReason === "length"
+				? "Response was truncated: the model reached its output token limit."
+				: `Request ${stopReason}`
+		expect(classifyRunOutcome(snapshot)).toEqual({ kind: "failed", stopReason, diagnostic })
 	})
 
 	it("rejects a final tool result message", () => {
@@ -237,6 +216,30 @@ describe("classifyRunOutcome", () => {
 			kind: "no-result",
 			lastEvent: { kind: "final-message", role: "toolResult" },
 		})
+	})
+
+	it("accepts a successful terminal workflow result submission", () => {
+		const snapshot: RunOutcomeSnapshot = {
+			active: true,
+			inputSeen: false,
+			runSeen: true,
+			promptSeen: true,
+			aborted: false,
+			finalEntry: createToolResultMessage("workflow_submit_result"),
+		}
+		expect(classifyRunOutcome(snapshot)).toEqual({ kind: "ok" })
+	})
+
+	it("rejects a failed terminal workflow result submission", () => {
+		const snapshot: RunOutcomeSnapshot = {
+			active: true,
+			inputSeen: false,
+			runSeen: true,
+			promptSeen: true,
+			aborted: false,
+			finalEntry: createToolResultMessage("workflow_submit_result", true),
+		}
+		expect(classifyRunOutcome(snapshot)).toMatchObject({ kind: "no-result" })
 	})
 
 	it("rejects a custom message after a real answer", () => {

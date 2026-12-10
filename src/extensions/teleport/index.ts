@@ -3,12 +3,10 @@ import { resolveGatewayCredentials } from "../../auth/gateway-credentials.js"
 import { loadConfig } from "../../config.js"
 import { isWindows } from "../../utils/os-metadata.js"
 import { isInSandboxCluster } from "../../utils/sandbox.js"
-import { getTeleportArgumentCompletions } from "./commands/args.js"
 import { TeleportRefusal } from "./commands/errors.js"
 import { runRemoteSessions } from "./commands/remote-sessions.js"
 import { runSshConfig } from "./commands/ssh-config.js"
 import { runSync } from "./commands/sync.js"
-import { runTeleport } from "./commands/teleport.js"
 import { runTerminal } from "./commands/terminal.js"
 import type { TeleportContext } from "./types.js"
 
@@ -17,14 +15,14 @@ type CommandFn = (args: string, ctx: TeleportContext) => Promise<void>
 function makeHandler(run: CommandFn) {
 	return async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
 		// Same credential resolution as every other harness caller: configured
-		// key first, then the SSO credential in auth.json. The cloud helpers
-		// take this bearer and derive org/user from workspace-tokens:verifyKey.
-		const apiKey = resolveGatewayCredentials(loadConfig()).token
+		// key first, then the SSO credential in auth.json. The whole credential
+		// travels on, because the SSO org header picks the org verifyKey reports.
 		const tctx: TeleportContext = {
-			apiKey,
+			credentials: resolveGatewayCredentials(loadConfig()),
 			endpoint: process.env.KIMCHI_REMOTE_ENDPOINT,
 			cwd: ctx.cwd,
 			signal: ctx.signal,
+			mode: ctx.mode,
 			ui: ctx.ui,
 			sessionFile: ctx.sessionManager.getSessionFile(),
 			getContextUsage: () => ctx.getContextUsage(),
@@ -40,17 +38,11 @@ function makeHandler(run: CommandFn) {
 }
 
 export default function teleportExtension(pi: ExtensionAPI): void {
-	// Teleport spawns/connects into sandbox workspaces from a local machine; it has
-	// no meaning inside a sandbox worker, so disable it there.
+	// These commands connect into sandbox workspaces from a local machine; they
+	// have no meaning inside a sandbox worker, so disable them there.
 	if (isInSandboxCluster() || isWindows()) {
 		return
 	}
-	pi.registerCommand("teleport", {
-		description:
-			"Teleport to a remote workspace: /teleport [name], /teleport --allow-dirty, /teleport --force, /teleport --workspace <id>, /teleport --git-repo <url> --branch <branch>, /teleport --fast",
-		getArgumentCompletions: (prefix) => getTeleportArgumentCompletions(prefix),
-		handler: makeHandler(runTeleport),
-	})
 	pi.registerCommand("terminal", {
 		description: "Open a raw SSH shell into a sandbox workspace",
 		handler: makeHandler(runTerminal),

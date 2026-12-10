@@ -40,12 +40,28 @@ const STARTUP_TIMEOUT_MS = 30_000
 /** Hard cap on a single `prompt()` round-trip so a regression can't hang CI. */
 const PROMPT_TIMEOUT_MS = 60_000
 
+/** Typed agent-method helpers layered onto the SDK 2.x `ClientContext`. The
+ * 2.x client API removed the legacy `ClientConnection` convenience methods
+ * (`loadSession`, `setSessionConfigOption`, ...) in favor of generic
+ * `request(method, params)`. Tests still read those calls as named methods,
+ * so the fixture re-exposes the two the suite uses via the checked-in method
+ * spec names — the same `methods.agent.session.*` constants the server side
+ * dispatches on. */
+export interface AgentMethodHelpers {
+	loadSession(params: acp.LoadSessionRequest): Promise<acp.LoadSessionResponse>
+	setSessionConfigOption(params: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse>
+}
+
+/** Client context handed to tests: the SDK `ClientContext` plus the legacy
+ * named agent-method helpers above. */
+export type TestClientContext = ClientContext & AgentMethodHelpers
+
 export interface AcpFixture {
 	homeDir: string
 	workDir: string
 	fake: FakeOpenAiServer
 	proc: ChildProcess
-	conn: ClientContext
+	conn: TestClientContext
 	client: RecordingClient
 	/** The initialize() response captured at connection setup, so tests can assert negotiated agent capabilities without a second initialization call. */
 	initializeResponse: acp.InitializeResponse
@@ -68,7 +84,9 @@ export interface AcpFixtureOptions {
 	account?: Parameters<typeof startFakeOpenAiServer>[0]["account"]
 	billingRows?: Parameters<typeof startFakeOpenAiServer>[0]["billingRows"]
 	/** Seed expiring canonical OAuth credentials and serve their fake replacement. */
-	oauth?: { refreshedAccessToken: string }
+	oauth?: { refreshedAccessToken: string; orgId?: string }
+	/** Serve the workspace verifyKey endpoint (see the fake server option). */
+	workspaceApi?: Parameters<typeof startFakeOpenAiServer>[0]["workspaceApi"]
 	responses: FakeResponseScript[]
 	/** Enable deterministic local embeddings for memory-edit tests. */
 	enableMemoryEmbeddings?: boolean
@@ -113,10 +131,14 @@ export interface AcpFixtureOptions {
 	/** Org policy served by the fake platform endpoints (api-keys:verify +
 	 *  settings:resolve). Omit to leave them 404 (fail-open, no policy). */
 	policy?: FakeOrgPolicy
+	/** Handle additional HTTP routes on the fake API server before built-in endpoints. */
+	httpHandler?: Parameters<typeof startFakeOpenAiServer>[0]["httpHandler"]
 	/** Reuse an existing home instead of a fresh temp dir (restart tests:
 	 *  the second CLI process must see the first one's session store). The
 	 *  fixture never deletes an overridden dir — the test owns its lifecycle. */
 	homeDirOverride?: string
+	/** Explicit agent directory relative to this fixture's isolated HOME. */
+	agentDirInHome?: string
 	/** Reuse an existing work dir (paired with homeDirOverride — the session
 	 *  log's cwd header must match for session/load). */
 	workDirOverride?: string
@@ -130,6 +152,14 @@ export interface AcpFixtureOptions {
 	 * Defaults to `workDir` (the ACP protocol's session cwd).
 	 */
 	processCwd?: string
+	/**
+	 * Seconds a bash command may run before the tool moves it to the
+	 * background. Defaults to 2, so background-bash scenarios hand off fast.
+	 * Tests whose command must finish inside the tool call (real work, not a
+	 * scripted sleep) need more: under parallel CI load such a command can
+	 * take longer than 2s and then still runs when the turn ends.
+	 */
+	bashHandoffSeconds?: number
 }
 
 export interface StartAcpFixtureOptions extends AcpFixtureOptions {
@@ -341,6 +371,8 @@ export async function startAcpFixture(options: StartAcpFixtureOptions): Promise<
 		account: options.account,
 		billingRows: options.billingRows,
 		policy: options.policy,
+		workspaceApi: options.workspaceApi,
+		httpHandler: options.httpHandler,
 	})
 
 	let proc: ChildProcess | null = null
@@ -432,7 +464,7 @@ export async function startAcpFixture(options: StartAcpFixtureOptions): Promise<
 						tokenUrl: `${fake.baseUrl}/oauth/token`,
 						clientId: "fake-client",
 						useIdToken: false,
-						orgId: "fake-org",
+						orgId: options.oauth.orgId ?? "fake-org",
 					},
 				}),
 			)
@@ -519,6 +551,8 @@ export async function startAcpFixture(options: StartAcpFixtureOptions): Promise<
 				// linkage so the child's mode resolution can't inherit the
 				// harness's runtime permission mode.
 				KIMCHI_PARENT_SESSION_ID: "",
+				// Drop the harness's agent dir so the child derives its own from HOME.
+				KIMCHI_CODING_AGENT_DIR: options.agentDirInHome ? join(homeDir, options.agentDirInHome) : "",
 				KIMCHI_DISABLE_BUILTIN_PROVIDERS: "1",
 				PI_SKIP_VERSION_CHECK: "1",
 				// Disable startup network hooks (self-update probe) so the
@@ -528,7 +562,7 @@ export async function startAcpFixture(options: StartAcpFixtureOptions): Promise<
 				// Background-bash scenarios script short sleeps (3–6s) that must
 				// hand off; keep the e2e handoff at 2s instead of the 15s product
 				// default (covered by unit tests).
-				KIMCHI_E2E_BASH_HANDOFF_SECONDS: "2",
+				KIMCHI_E2E_BASH_HANDOFF_SECONDS: String(options.bashHandoffSeconds ?? 2),
 				// Keep the /v1/me identity lookup (telemetry pre-session) on the
 				// fake server; otherwise it would reach the real app API.
 				KIMCHI_REMOTE_ENDPOINT: fake.baseUrl,
@@ -560,7 +594,23 @@ export async function startAcpFixture(options: StartAcpFixtureOptions): Promise<
 			.onRequest(acp.methods.client.elicitation.create, ({ params }) => recordingClient.createElicitation(params))
 			.onRequest("*", ({ method, params }) => recordingClient.extMethod(method, params))
 			.onNotification("*", ({ method, params }) => recordingClient.extNotification(method, params))
-		const conn = app.connect(stream).agent
+		const rawConn = app.connect(stream).agent
+		// Named agent-method seam over the 2.x generic request API (see
+		// AgentMethodHelpers). The proxy keeps `this` bound to the underlying
+		// ClientContext for everything else.
+		const conn: TestClientContext = new Proxy(rawConn, {
+			get(target, prop, receiver) {
+				if (prop === "loadSession") {
+					return (params: acp.LoadSessionRequest) => target.request(acp.methods.agent.session.load, params)
+				}
+				if (prop === "setSessionConfigOption") {
+					return (params: acp.SetSessionConfigOptionRequest) =>
+						target.request(acp.methods.agent.session.setConfigOption, params)
+				}
+				const value = Reflect.get(target, prop, receiver)
+				return typeof value === "function" ? value.bind(target) : value
+			},
+		})
 
 		// If kimchi crashes on startup this rejects within the timeout.
 		const initResult = await Promise.race([
