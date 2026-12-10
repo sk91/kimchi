@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util"
 import { parseArgs as parsePiArgs } from "@earendil-works/pi-coding-agent"
-import { type CliMode, getCliModeArg, PROTOCOL_MODES } from "./cli-modes.js"
+import { type CliMode, getCliModeArg, hasPrintFlag, PROTOCOL_MODES } from "./cli-modes.js"
 
 // Re-export the shared leaf-module helpers so existing callers can keep
 // importing them from cli-args.ts without touching their import paths.
@@ -28,10 +28,13 @@ const PRE_DISPATCH_VALUE_FLAG_SHORTS: Record<string, string | undefined> = {
 	export: undefined,
 	extension: "e",
 	skill: undefined,
+	"additional-skill-paths": undefined,
 	"prompt-template": undefined,
 	theme: undefined,
 	name: "n",
 	"session-id": undefined,
+	"tui-mode": undefined,
+	"agent-dir": undefined,
 }
 
 const PRE_DISPATCH_VALUE_FLAGS = new Set(
@@ -106,7 +109,7 @@ export const CLI_OPTIONS: Record<string, CliOptionDef> = {
 	},
 	"enable-experimental-features": {
 		type: "boolean",
-		description: "Enable experimental features, such as kimchi-experimental models and the background daemon",
+		description: "Enable experimental features, such as /review, kimchi-experimental models, and the background daemon",
 	},
 	thinking: {
 		type: "string",
@@ -196,6 +199,45 @@ export const CLI_OPTIONS: Record<string, CliOptionDef> = {
 		type: "boolean",
 		description: "Ignore project-local files for this run",
 	},
+	review: {
+		type: "boolean",
+		description: "Enable review mode and its submit tools",
+		hidden: true,
+	},
+	"trust-change": {
+		type: "boolean",
+		description: "Permit repository code for a plain headless /review target",
+		hidden: true,
+	},
+	"allow-install": {
+		type: "boolean",
+		description: "Approve dependency installation for an executing /review target",
+		hidden: true,
+	},
+	"review-writer": {
+		type: "string",
+		description: "Writer ID for submitted review records (default: final)",
+		placeholder: "<name>",
+		hidden: true,
+	},
+	"review-writer-limit": {
+		type: "string",
+		description: "Maximum findings per non-final writer: decimal integer 1–1000 (default: 50; final is always 50)",
+		placeholder: "<n>",
+		hidden: true,
+	},
+	"review-context-dir": {
+		type: "string",
+		description: "Review context directory (default: .kimchi/review-context under the current project)",
+		placeholder: "<path>",
+		hidden: true,
+	},
+	"review-output-dir": {
+		type: "string",
+		description: "Review output directory (default: .kimchi/review-output under the current project)",
+		placeholder: "<path>",
+		hidden: true,
+	},
 	"permissions-config": {
 		type: "string",
 		description: "Replace the merged permissions config with this file",
@@ -209,6 +251,23 @@ export const CLI_OPTIONS: Record<string, CliOptionDef> = {
 	"mcp-config": {
 		type: "string",
 		description: "Use a specific MCP configuration file",
+		placeholder: "<path>",
+	},
+	"additional-skill-paths": {
+		type: "string",
+		multiple: true,
+		description: "Additional skill root directories (repeatable)",
+		placeholder: "<path>",
+	},
+	"tui-mode": {
+		type: "string",
+		description: "TUI mode for this session (fullscreen or regular)",
+		placeholder: "<mode>",
+	},
+	"agent-dir": {
+		type: "string",
+		description:
+			"Override the agent dir (skills, agents, auth, settings) for this run (default: ~/.config/kimchi/harness)",
 		placeholder: "<path>",
 	},
 	verbose: {
@@ -231,11 +290,17 @@ export const CLI_OPTIONS: Record<string, CliOptionDef> = {
 	},
 }
 
+export interface SessionResourceFlags {
+	noSkills?: boolean
+	noContextFiles?: boolean
+}
+
 /**
  * Parsed Kimchi-local CLI flags that affect the running session / model
  * selection. Only options listed in `CACHEABLE_OPTION_NAMES` are cached;
  * one-shot flags (help, version, export, resume, etc.) are handled before or
- * outside the session loop.
+ * outside the session loop. `no-context-files` and `no-skills` are Pi's own
+ * flags, read with Pi's parser after the cacheable options.
  */
 export interface SessionCliArgs {
 	options: {
@@ -257,11 +322,21 @@ export interface SessionCliArgs {
 		"dangerously-skip-permissions"?: boolean
 		approve?: boolean
 		"no-approve"?: boolean
+		review?: boolean
+		"trust-change"?: boolean
+		"allow-install"?: boolean
+		"review-writer"?: string
+		"review-writer-limit"?: string
+		"review-context-dir"?: string
+		"review-output-dir"?: string
 		"permissions-config"?: string
 		"bash-process-limit"?: string
 		"mcp-config"?: string
+		"additional-skill-paths"?: string[]
 		verbose?: boolean
 		"no-auto-update"?: boolean
+		"no-context-files"?: boolean
+		"no-skills"?: boolean
 	}
 	positionals: string[]
 }
@@ -275,6 +350,12 @@ let cachedCliArgs: SessionCliArgs | undefined
  * receive.
  */
 export function populateCliArgs(args: string[]): void {
+	// Validate the raw --additional-skill-paths occurrences before any cached
+	// value is consumed: node:util parseArgs (strict:false) reports a dangling
+	// flag as boolean `true` and `--additional-skill-paths --` as the path value
+	// `"--"`, and either would spread into ACP loader options or non-ACP
+	// discovery as a bogus root.
+	assertAdditionalSkillPathsWellFormed(args)
 	const parsed = parseCliArgs(args)
 	// Validate eagerly so an invalid operator value fails fast with a clear
 	// error instead of surfacing mid-session from the first bash call.
@@ -319,6 +400,16 @@ for (const [name, short] of Object.entries(PRE_DISPATCH_VALUE_FLAG_SHORTS)) {
 	PARSE_ARGS_OPTIONS[name] ??= { type: "string", ...(short ? { short } : {}) }
 }
 
+/** Tokens that consume the following token as their value, per the derived
+ * parseArgs schema (long and short forms). Used to tell a value-position token
+ * (e.g. the `--additional-skill-paths` in `--system-prompt
+ * --additional-skill-paths`) apart from a standalone flag occurrence. */
+const VALUE_FLAG_TOKENS = new Set<string>(
+	Object.entries(PARSE_ARGS_OPTIONS).flatMap(([name, opt]) =>
+		opt.type === "string" ? [`--${name}`, ...(opt.short ? [`-${opt.short}`] : [])] : [],
+	),
+)
+
 /** Option names that affect the running session and are cached in `SessionCliArgs`. */
 export const CACHEABLE_OPTION_NAMES = [
 	"provider",
@@ -339,9 +430,17 @@ export const CACHEABLE_OPTION_NAMES = [
 	"dangerously-skip-permissions",
 	"approve",
 	"no-approve",
+	"review",
+	"trust-change",
+	"allow-install",
+	"review-writer",
+	"review-writer-limit",
+	"review-context-dir",
+	"review-output-dir",
 	"permissions-config",
 	"bash-process-limit",
 	"mcp-config",
+	"additional-skill-paths",
 	"verbose",
 	"no-auto-update",
 ] as const satisfies ReadonlyArray<keyof SessionCliArgs["options"]>
@@ -374,6 +473,10 @@ export function parseCliArgs(args: string[]): SessionCliArgs {
 		}
 		;(options as Record<string, unknown>)[key] = value
 	}
+	// Pi's parser also knows their short forms (-nc, -ns).
+	const piArgs = parsePiArgs(stripAdditionalSkillsPathsArg(args))
+	if (piArgs.noContextFiles) options["no-context-files"] = true
+	if (piArgs.noSkills) options["no-skills"] = true
 	return { options, positionals }
 }
 
@@ -389,6 +492,15 @@ export function getParsedCliArgs(): SessionCliArgs {
 		cachedCliArgs = parseCliArgs(process.argv.slice(2))
 	}
 	return cachedCliArgs
+}
+
+/** Fail explicitly when a print session has not selected its review protocol. */
+export function printReviewRequiredError(args: string[], parsed = getParsedCliArgs()): string | undefined {
+	if (parsed.options.review === true || getCliModeArg(args) === "acp") return undefined
+	if (!hasPrintFlag(args) && getCliModeArg(args) !== "json") return undefined
+	const prompt = parsed.positionals.find((value) => value.trim().length > 0)?.trimStart()
+	if (prompt !== "/review" && !prompt?.startsWith("/review ")) return undefined
+	return "Print-mode /review requires --review. Pass --review to enable review mode and its output protocol."
 }
 
 export function normalizeResumeIdArgs(args: string[]): string[] {
@@ -419,6 +531,9 @@ function isPathLike(value: string): boolean {
 
 export function isCliAtFileArg(arg: string, index: number, args: string[]): boolean {
 	if (!arg.startsWith("@") || arg === "@") return false
+	// The local --additional-skill-paths value is an option value, but Pi's
+	// parser cannot know this Kimchi-local flag and would read it as a positional.
+	if (isAdditionalSkillPathsValueIndex(index, args)) return false
 	// Use Pi's parser as the source of truth instead of mirroring every value-taking flag.
 	return parsePiArgs(args.slice(0, index + 1)).fileArgs.length > parsePiArgs(args.slice(0, index)).fileArgs.length
 }
@@ -459,6 +574,116 @@ export function hasFermentOneshotArg(args: readonly string[]): boolean {
 
 export function stripExperimentalFeaturesArg(args: string[]): string[] {
 	return args.filter((a) => a !== "--enable-experimental-features")
+}
+
+/**
+ * Remove Kimchi-local `--additional-skill-paths` flags from raw argv before
+ * upstream pi parses it — never rewrite them to another option.
+ *
+ * Recognizes the separated (`--additional-skill-paths <path>`) and equals
+ * (`--additional-skill-paths=<path>`) forms and drops the flag and its value
+ * token. Everything else — including explicit upstream `--skill` flags,
+ * prompt positionals, and unrelated options — passes through untouched. A
+ * `--additional-skill-paths` token that is itself the value of another option
+ * (as in `--system-prompt --additional-skill-paths`) is left verbatim: it is
+ * not a standalone flag occurrence. A dangling standalone
+ * `--additional-skill-paths` (no following value, or followed by a bare `--`)
+ * is simply dropped so the Kimchi-local flag never reaches pi; startup
+ * validation reports the missing value. The first bare `--` ends option
+ * parsing: every token after it is positional and is copied verbatim.
+ */
+export function stripAdditionalSkillsPathsArg(args: string[]): string[] {
+	const occurrences = scanAdditionalSkillsPathsArgs(args)
+	if (occurrences.length === 0) return args
+	const dropped = new Set<number>()
+	for (const occurrence of occurrences) {
+		dropped.add(occurrence.index)
+		if (occurrence.valueIndex !== undefined) dropped.add(occurrence.valueIndex)
+	}
+	return args.filter((_, index) => !dropped.has(index))
+}
+
+/** A standalone `--additional-skill-paths` occurrence in raw argv. */
+interface AdditionalSkillsPathsOccurrence {
+	/** Index of the flag token itself. */
+	index: number
+	/** Index of the token holding the value, for the separated form. */
+	valueIndex?: number
+	/** The path value. Undefined for a dangling flag (terminal or before a bare `--`). */
+	value?: string
+}
+
+/**
+ * Scan raw argv left-to-right, classifying every actual standalone
+ * `--additional-skill-paths` occurrence with the same value-position and
+ * bare-`--` rules node:util.parseArgs applies:
+ *
+ * - a token directly after a value-taking option (VALUE_FLAG_TOKENS, long or
+ *   short form) is that option's value, never a standalone flag, even when it
+ *   is flag-shaped;
+ * - the first bare `--` ends option parsing: everything after it is
+ *   positional and is never scanned;
+ * - a following bare `--` is the option-terminator, not a path value: the
+ *   occurrence is dangling.
+ */
+function scanAdditionalSkillsPathsArgs(args: string[]): AdditionalSkillsPathsOccurrence[] {
+	const occurrences: AdditionalSkillsPathsOccurrence[] = []
+	let inValuePosition = false
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i]
+		if (inValuePosition) {
+			inValuePosition = false
+			continue
+		}
+		if (arg === "--") return occurrences
+		if (arg.startsWith("--additional-skill-paths=")) {
+			occurrences.push({ index: i, value: arg.slice("--additional-skill-paths=".length) })
+			continue
+		}
+		if (arg === "--additional-skill-paths") {
+			const next = i + 1 < args.length ? args[i + 1] : undefined
+			if (next !== undefined && next !== "--") {
+				occurrences.push({ index: i, valueIndex: i + 1, value: next })
+				i += 1
+			} else {
+				occurrences.push({ index: i })
+			}
+			continue
+		}
+		inValuePosition = VALUE_FLAG_TOKENS.has(arg)
+	}
+	return occurrences
+}
+
+/** True when the token at `index` is a separated `--additional-skill-paths`
+ * value — an option value, never a positional @file. */
+function isAdditionalSkillPathsValueIndex(index: number, args: string[]): boolean {
+	return scanAdditionalSkillsPathsArgs(args).some((occurrence) => occurrence.valueIndex === index)
+}
+
+/**
+ * Reject malformed raw `--additional-skill-paths` occurrences with a clear
+ * startup error, using the strip helper's scan rules. Rejects a terminal
+ * standalone flag, an empty `--additional-skill-paths=`, and
+ * `--additional-skill-paths --` (which node parses as the path value `"--"`).
+ * Never rejects local-looking tokens belonging to another value-taking
+ * option nor tokens after a bare `--`.
+ */
+export function assertAdditionalSkillPathsWellFormed(args: string[]): void {
+	for (const occurrence of scanAdditionalSkillsPathsArgs(args)) {
+		if (occurrence.value === undefined || occurrence.value === "") {
+			throw new Error("--additional-skill-paths requires a path")
+		}
+	}
+}
+
+/**
+ * Validated process-scoped additional skill roots (typed empty array when the
+ * flag is absent). Raw occurrences are validated by populateCliArgs, so no
+ * boolean `true` or `"--"` pseudo-value can reach consumers here.
+ */
+export function resolveAdditionalSkillPaths(parsed: SessionCliArgs = getParsedCliArgs()): string[] {
+	return parsed.options["additional-skill-paths"] ?? []
 }
 
 /** Kimchi Studio still starts new terminal sessions with `--model multi-model`.

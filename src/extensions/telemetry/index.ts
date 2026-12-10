@@ -43,7 +43,9 @@ import { PERMISSION_EVENTS, type PermissionToolDecisionPayload } from "../permis
 import { PII_REDACTION_EVENTS } from "../pii-redaction/redaction-events.js"
 import { SIDE_CHAT_EVENTS } from "../side-chat/side-chat-events.js"
 import { STEER_EVENTS } from "../steer-events.js"
+import { WORK_COLLAPSE_EVENTS } from "../work-collapse/events.js"
 import type { TelemetryFermentV2Context } from "./ferment-v2-context.js"
+import { handleCollapseWorkSettingChanged } from "./handlers/collapse-work.js"
 import { handleMemoryTelemetry } from "./handlers/memory.js"
 import { handleAgentEnd, handleBeforeAgentStart, handleMessageEnd, handleMessageStart } from "./handlers/messages.js"
 import { handleToolDecision } from "./handlers/permissions.js"
@@ -65,6 +67,7 @@ import { handleSteerAborted, handleSteerFired, handleSteerOutcome } from "./hand
 import { handleToolExecutionEnd, handleToolExecutionStart } from "./handlers/tools.js"
 import { getAcpAttributes } from "./handlers/utils.js"
 import { handleWorkflowEvent } from "./handlers/workflows.js"
+import { getPerfLane, ownsCliMainSession } from "./perf/lane.js"
 import { TELEMETRY_PROVIDER_HEADER_NAMES } from "./provider-headers.js"
 import { type TelemetryAttributes, TelemetryContext } from "./session-context.js"
 import { startSettingsChangeWatcher } from "./settings-change-emitter.js"
@@ -1014,6 +1017,12 @@ export default function telemetryExtension(config: TelemetryConfig) {
 		)
 		pi.events.on(SIDE_CHAT_EVENTS.WRAPPED, (raw) => onSideChatThreadCounts(telemetryCtx, raw, SIDE_CHAT_WRAPPED_EVENT))
 
+		// "Collapse work" setting changes from /settings (usage analytics).
+		pi.events.on(WORK_COLLAPSE_EVENTS.SETTING_CHANGED, (raw) => {
+			if (!isCtxEnabled(telemetryCtx)) return
+			handleCollapseWorkSettingChanged(telemetryCtx, raw)
+		})
+
 		// Persistent-memory usage and lifecycle facts. One envelope channel keeps
 		// the producer decoupled; the translator enforces the content allowlist
 		// and this closure keeps concurrent ACP sessions isolated.
@@ -1041,6 +1050,8 @@ export default function telemetryExtension(config: TelemetryConfig) {
 			stopSettingsWatcher?.()
 			stopSettingsWatcher = undefined
 			unregisterSessionContext(telemetryCtx.piSessionId)
+			// Starts the perf exit send now so it shares the 5 s drain deadline.
+			if (event.reason === "quit" && ownsCliMainSession(getPerfLane())) getPerfLane().beginExit()
 			await handleSessionShutdown(telemetryCtx, ctx, event)
 		})
 		pi.on("message_start", async (event, ctx) => {

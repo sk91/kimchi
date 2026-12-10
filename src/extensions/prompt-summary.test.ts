@@ -3,6 +3,7 @@ import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent"
 import type { Component } from "@earendil-works/pi-tui"
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { createContext } from "./__mocks__/context.js"
+import { messageRenderOptions } from "./__mocks__/keybinding-hints.js"
 import { clearAutoRoutingState, setAutoRoutingState } from "./auto-model/state.js"
 import promptSummaryExtension, { holdPromptSummary, promptSummaryRenderer } from "./prompt-summary.js"
 
@@ -333,9 +334,10 @@ describe("prompt summary stale-ctx crash prevention", () => {
 			},
 		)
 
-		// Wait for polling to complete (2 retries × 50ms + buffer)
-		await new Promise((resolve) => setTimeout(resolve, 200))
-
+		// Wait for the send, not a fixed time: a busy runner can delay the polls.
+		await vi.waitFor(() => expect(harness.sent).toHaveLength(1), { timeout: 4_000, interval: 10 })
+		// A few more poll intervals: the poller must stop after the send.
+		await new Promise((resolve) => setTimeout(resolve, 150))
 		expect(harness.sent).toHaveLength(1)
 		expect(idleCalls).toBe(3)
 		const message = harness.sent[0] as { customType: string }
@@ -442,7 +444,7 @@ describe("prompt summary renderer", () => {
 				customType: "prompt-summary",
 				details,
 			} as unknown as Parameters<typeof promptSummaryRenderer>[0],
-			{ expanded: false, outputPad: 0 },
+			messageRenderOptions(false, 0),
 			theme,
 		)
 		return (component as Component | undefined)?.render(80).join("\n") ?? ""

@@ -6,6 +6,7 @@ import { type Component, visibleWidth } from "@earendil-works/pi-tui"
 import { describe, expect, it, onTestFinished, vi } from "vitest"
 import { createCommandContext } from "./__mocks__/context.js"
 import { createExtensionApi } from "./__mocks__/extension-api.js"
+import { withExperimentalFeatures } from "./experimental.js"
 import helpExtension from "./help.js"
 import { SLASH_COMMANDS } from "./slash-commands.js"
 
@@ -68,7 +69,7 @@ describe("help overlay — narrow terminals", () => {
 	for (const width of [1, 2, 3, 4, 5, 8, 10, 16, 24]) {
 		it(`renders without crashing or overflowing at width ${width}`, async () => {
 			const component = await mountHelpOverlay()
-			let lines: string[] = []
+			let lines: readonly string[] = []
 			expect(() => {
 				lines = component.render(width)
 			}).not.toThrow()
@@ -108,6 +109,33 @@ describe("help — rating shortcuts", () => {
 })
 
 describe("help — slash command list", () => {
+	it("lists /factories in terminal help only when extensions.factories is enabled", async () => {
+		const prev = process.env.KIMCHI_ENABLE_RESOURCES
+		onTestFinished(() => {
+			if (prev === undefined) delete process.env.KIMCHI_ENABLE_RESOURCES
+			else process.env.KIMCHI_ENABLE_RESOURCES = prev
+		})
+		delete process.env.KIMCHI_ENABLE_RESOURCES
+		expect((await mountHelpOverlay()).render(80).join("\n")).not.toContain("/factories")
+
+		process.env.KIMCHI_ENABLE_RESOURCES = "extensions.factories"
+		expect((await mountHelpOverlay()).render(80).join("\n")).toContain("/factories")
+		const ctx = createCommandContext()
+		await registerHelp()("", { ...ctx, mode: "rpc" })
+		expect(vi.mocked(ctx.ui.notify).mock.calls[0][0]).not.toContain("/factories")
+	})
+
+	it("lists /review only when experimental features are enabled", async () => {
+		await withExperimentalFeatures(false, async () => {
+			const component = await mountHelpOverlay()
+			expect(component.render(80).join("\n")).not.toContain("/review")
+		})
+		await withExperimentalFeatures(true, async () => {
+			const component = await mountHelpOverlay()
+			expect(component.render(80).join("\n")).toContain("/review")
+		})
+	})
+
 	// pi's interactive mode handles these itself (/settings, /model and
 	// /scoped-models in its submit handler; /compact, /name and /new as core
 	// commands), so no kimchi extension ever calls registerCommand for them.
@@ -201,6 +229,18 @@ describe("help — slash command list", () => {
 		}
 	})
 
+	it("removes only teleport while preserving the remote workspace commands", () => {
+		const registered = registeredCommandNames()
+		expect(registered.has("teleport")).toBe(false)
+		expect(SLASH_COMMANDS).not.toHaveProperty("teleport")
+		for (const name of ["terminal", "sync", "remote-sessions", "ssh-config", "remote-run"]) {
+			expect(registered.has(name), `/${name} must remain registered`).toBe(true)
+		}
+		for (const name of ["terminal", "sync", "remote-sessions"]) {
+			expect(SLASH_COMMANDS, `/${name} must remain advertised`).toHaveProperty(name)
+		}
+	})
+
 	it("no longer lists the deprecated /multi-model and describes /resources as the resources manager", () => {
 		// Multi-model is deprecated since the Auto default (#1357); the command
 		// still exists for role configuration but is not advertised.
@@ -226,7 +266,6 @@ describe("help — slash command list", () => {
 			"budget",
 			"memory-residency",
 			"update",
-			"teleport",
 			"status",
 			"hooks",
 		]) {

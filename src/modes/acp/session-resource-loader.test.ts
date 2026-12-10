@@ -111,6 +111,7 @@ interface Harness {
 interface HarnessOptions {
 	parkDiscovery?: () => Promise<boolean>
 	lateContributedDir?: string
+	skillOptions?: { noSkills?: boolean; additionalSkillPaths?: string[] }
 }
 
 async function setupHarness(opts: HarnessOptions = {}): Promise<Harness> {
@@ -157,12 +158,14 @@ async function setupHarness(opts: HarnessOptions = {}): Promise<Harness> {
 		settingsManager,
 		extensionFactories: [extension],
 		eventBus: bus,
+		...opts.skillOptions,
 	})
 	const loader = new AcpSessionResourceLoader({
 		mainLoader,
 		cwd,
 		agentDir,
 		settingsManager,
+		skillOptions: opts.skillOptions,
 		baseAppend: () => ["base append"],
 	})
 	// Mirrors createSessionSettings: the loader is loaded before the session
@@ -250,6 +253,57 @@ describe("AcpSessionResourceLoader — real-loader skill refresh", () => {
 		}
 	})
 
+	it("retains additional-path skills across refreshes and reflects add/edit/delete there", async () => {
+		// Process-private root supplied via --additional-skill-paths: the main
+		// loader scans it initially, and every refresh's throwaway discovery
+		// loader must scan the SAME root or the skills vanish on first refresh.
+		const privateSkills = makeTmpDir()
+		writeSkill(privateSkills, "private-skill", "Process-scoped skill")
+		const h = await setupHarness({ skillOptions: { additionalSkillPaths: [privateSkills] } })
+		try {
+			// Initial palette: settings + extension + the private root's skill.
+			expect(skillNames(h.loader)).toEqual(["ext-skill", "private-skill", "project-skill", "settings-skill"])
+
+			// A refresh keeps the additional-path skill (no vanish on refresh).
+			writeSkill(h.settingsSkills, "unrelated-late-skill", "Appears alongside")
+			await h.loader.refreshSkills(h.session)
+			expect(skillNames(h.loader)).toEqual([
+				"ext-skill",
+				"private-skill",
+				"project-skill",
+				"settings-skill",
+				"unrelated-late-skill",
+			])
+
+			// Add inside the private root: picked up after a refresh.
+			writeSkill(privateSkills, "late-private-skill", "Added after setup v1")
+			await h.loader.refreshSkills(h.session)
+			expect(skillNames(h.loader)).toContain("late-private-skill")
+
+			// Edit there: the refreshed snapshot carries the new description.
+			rewriteSkill(privateSkills, "late-private-skill", "Edited private description v2")
+			await h.loader.refreshSkills(h.session)
+			const edited = h.loader.getSkills().skills.find((s) => s.name === "late-private-skill")
+			expect(edited?.description).toBe("Edited private description v2")
+
+			// Delete there: dropped from the snapshot, the rest retained.
+			rmSync(join(privateSkills, "late-private-skill"), { recursive: true, force: true })
+			await h.loader.refreshSkills(h.session)
+			expect(skillNames(h.loader)).toEqual([
+				"ext-skill",
+				"private-skill",
+				"project-skill",
+				"settings-skill",
+				"unrelated-late-skill",
+			])
+
+			// The refreshes never re-ran the extension factories.
+			expect(h.factoryRuns()).toBe(1)
+		} finally {
+			await dispose(h)
+		}
+	})
+
 	it("reflects a committed snapshot in the served append prompt and the session's rebuilt system prompt", async () => {
 		const h = await setupHarness()
 		try {
@@ -269,6 +323,23 @@ describe("AcpSessionResourceLoader — real-loader skill refresh", () => {
 			h.session.setActiveToolsByName(h.session.getActiveToolNames())
 			expect(h.session.systemPrompt).toContain("prompt-skill")
 			expect(h.session.systemPrompt).toContain("base append")
+		} finally {
+			await dispose(h)
+		}
+	})
+
+	it("keeps --no-skills and --skill on a refresh", async () => {
+		const explicitSkills = makeTmpDir()
+		writeSkill(explicitSkills, "explicit-skill", "From --skill")
+		const h = await setupHarness({ skillOptions: { noSkills: true, additionalSkillPaths: [explicitSkills] } })
+		try {
+			writeSkill(h.settingsSkills, "late-settings-skill", "Hidden by --no-skills")
+			await h.loader.refreshSkills(h.session)
+
+			const names = skillNames(h.loader)
+			expect(names).toContain("explicit-skill")
+			expect(names).not.toContain("settings-skill")
+			expect(names).not.toContain("late-settings-skill")
 		} finally {
 			await dispose(h)
 		}
