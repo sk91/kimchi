@@ -171,7 +171,7 @@ import {
 	withWorkingHidden,
 } from "./prompts.js"
 import { routeApproval, routeQuestionnaire } from "./requester-registry.js"
-import { evaluateRules, parseRules, stringifyRule } from "./rules.js"
+import { compileConfigRules, evaluateRules, parseRules, stringifyRule } from "./rules.js"
 import { SessionMemory } from "./session-memory.js"
 import { canPromptThroughSession, resolveSessionPermissionPrompter } from "./session-prompter-registry.js"
 import {
@@ -916,14 +916,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 	// current user-input cycle so we can detect text-only turns (plan output).
 
 	function rebuildConfigRules(): void {
-		configRules = [
-			...parseRules(loaded.allowBySource.local, "allow", "local"),
-			...parseRules(loaded.allowBySource.project, "allow", "project"),
-			...parseRules(loaded.allowBySource.user, "allow", "user"),
-			...parseRules(loaded.denyBySource.local, "deny", "local"),
-			...parseRules(loaded.denyBySource.project, "deny", "project"),
-			...parseRules(loaded.denyBySource.user, "deny", "user"),
-		]
+		configRules = compileConfigRules(loaded)
 	}
 
 	/**
