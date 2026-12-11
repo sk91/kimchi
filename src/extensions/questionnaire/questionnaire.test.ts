@@ -1,6 +1,11 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent"
+import { getKeybindings, TuiMainScreen } from "@earendil-works/pi-tui"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { makeMockTerminal } from "../../../tests/unit/pi-tui-fake-terminal.js"
+import { createContext } from "../__mocks__/context.js"
 import { setExperimentalFeaturesEnabled } from "../experimental.js"
+import { sessionPromptQueue } from "../permissions/prompt-queue.js"
+import { registerRequesterHooks } from "../permissions/requester-registry.js"
 import questionnaireExtension, { formatAnswerText, normalizeQuestionType } from "./questionnaire.js"
 
 afterEach(() => {
@@ -89,6 +94,41 @@ describe("questionnaire confirm validation", () => {
 		expect(result.details.cancelled).toBe(true)
 		expect(result.content[0]?.text).toContain('type "confirm"')
 		expect(result.content[0]?.text).toContain("must not set allowOther")
+	})
+})
+
+describe("questionnaire held for another session", () => {
+	it("returns the instruction for the model and the session for a one-line card, opening no form", async () => {
+		const tool = registeredQuestionnaireTool()
+		const release = registerRequesterHooks("held-session", {
+			routeQuestionnaire: () => ({ forAnotherSession: true }),
+			takeQuestionnaireRoute: () => ({
+				forAnotherSession: true,
+				held: { reason: "Held, not failed: send these to shop.", to: "shop [9968f9]" },
+			}),
+			routeApproval: () => undefined,
+		})
+		const custom = vi.fn()
+		const ctx = createContext({
+			sessionManager: { getSessionId: () => "held-session" },
+			ui: { custom },
+		})
+		try {
+			const result = await tool.execute(
+				"call-1",
+				{ questions: [{ id: "ship", prompt: "Ship it?" }] },
+				undefined,
+				undefined,
+				ctx,
+			)
+			expect(result).toEqual({
+				content: [{ type: "text", text: "Held, not failed: send these to shop." }],
+				details: { heldFor: "shop [9968f9]" },
+			})
+			expect(custom).not.toHaveBeenCalled()
+		} finally {
+			release()
+		}
 	})
 })
 
@@ -309,7 +349,7 @@ describe("questionnaire environment behavior", () => {
 			})),
 			setWorkingVisible: vi.fn(),
 		}
-		const ctx = { hasUI: true, ui }
+		const ctx = { hasUI: true, ui, sessionManager: createContext().sessionManager }
 		if (mode !== undefined) (ctx as { mode?: string }).mode = mode
 		return { ctx, ui }
 	}
@@ -416,6 +456,7 @@ describe("questionnaire environment behavior", () => {
 		await tool.execute("call-1", { questions: [{ id: "ship", prompt: "Ship it?" }] }, undefined, undefined, {
 			hasUI: true,
 			ui: { custom: vi.fn(async () => ({ questions: [], answers: [], cancelled: false })) },
+			sessionManager: { getSessionId: () => "test-session" },
 			mode: "tui",
 		})
 
@@ -447,7 +488,7 @@ describe("questionnaire environment behavior", () => {
 
 	// ─── herdr:blocked signaling ───────────────────────────────────────────────
 
-	it("keeps blocked active while the TUI form is pending and clears it after submission", async () => {
+	it("keeps a questionnaire in front of a queued approval until the user answers", async () => {
 		const pi = makePi(["questionnaire"])
 		questionnaireExtension(pi as unknown as ExtensionAPI)
 		const tool = pi.registerTool.mock.calls[0]?.[0] as {
@@ -468,23 +509,25 @@ describe("questionnaire environment behavior", () => {
 				}),
 		)
 
+		const { ctx } = makeCtx("tui")
 		const pending = tool.execute(
 			"call-1",
 			{ header: "Ship release", questions: [{ id: "ship", prompt: "Ship it?" }] },
 			undefined,
 			undefined,
-			{
-				hasUI: true,
-				ui: { custom },
-				mode: "tui",
-			},
+			{ ...ctx, ui: { custom } },
 		)
 
 		const blockedCalls = () => pi.events.emit.mock.calls.filter(([channel]) => channel === "herdr:blocked")
 		expect(blockedCalls()).toEqual([["herdr:blocked", { active: true, label: "Questionnaire" }]])
 
+		const approve = vi.fn(async () => true)
+		const approval = sessionPromptQueue(ctx.sessionManager).enqueue(approve)
+		expect(approve).not.toHaveBeenCalled()
 		resolveForm({ questions: [], answers: [], cancelled: false })
 		await pending
+		expect(await approval).toBe(true)
+		expect(approve).toHaveBeenCalledOnce()
 
 		expect(blockedCalls()).toEqual([
 			["herdr:blocked", { active: true, label: "Questionnaire" }],
@@ -492,7 +535,7 @@ describe("questionnaire environment behavior", () => {
 		])
 	})
 
-	it("clears blocked when the form is cancelled", async () => {
+	it("closes an active form and releases the queue when its turn is aborted", async () => {
 		const pi = makePi(["questionnaire"])
 		questionnaireExtension(pi as unknown as ExtensionAPI)
 		const tool = pi.registerTool.mock.calls[0]?.[0] as {
@@ -505,16 +548,26 @@ describe("questionnaire environment behavior", () => {
 			) => Promise<{ content: { text: string }[]; details: { cancelled: boolean } }>
 		}
 
-		const custom = vi.fn(async () => ({ questions: [], answers: [], cancelled: true }))
-		const result = await tool.execute(
+		const ctx = createContext()
+		const abort = new AbortController()
+		const tui = new TuiMainScreen(makeMockTerminal().terminal)
+		const custom = (factory: Parameters<ExtensionUIContext["custom"]>[0]) =>
+			new Promise((resolve, reject) => {
+				void Promise.resolve(
+					factory(tui, ctx.ui.theme, getKeybindings() as Parameters<typeof factory>[2], resolve),
+				).catch(reject)
+			})
+		const pending = tool.execute(
 			"call-1",
 			{ questions: [{ id: "ship", prompt: "Ship it?" }] },
+			abort.signal,
 			undefined,
-			undefined,
-			{ hasUI: true, ui: { custom }, mode: "tui" },
+			{ ...ctx, ui: { ...ctx.ui, custom } },
 		)
-
-		expect(result.details.cancelled).toBe(true)
+		const next = sessionPromptQueue(ctx.sessionManager).enqueue(async () => "next approval")
+		abort.abort()
+		expect((await pending).details.cancelled).toBe(true)
+		expect(await next).toBe("next approval")
 		expect(pi.events.emit.mock.calls.filter(([channel]) => channel === "herdr:blocked")).toEqual([
 			["herdr:blocked", { active: true, label: "Questionnaire" }],
 			["herdr:blocked", { active: false }],
@@ -541,6 +594,7 @@ describe("questionnaire environment behavior", () => {
 			tool.execute("call-1", { questions: [{ id: "ship", prompt: "Ship it?" }] }, undefined, undefined, {
 				hasUI: true,
 				ui: { custom },
+				sessionManager: { getSessionId: () => "test-session" },
 				mode: "tui",
 			}),
 		).rejects.toThrow("form crashed")
@@ -596,6 +650,7 @@ describe("questionnaire environment behavior", () => {
 		const result = await tool.execute("call-1", { questions: [] }, undefined, undefined, {
 			hasUI: true,
 			ui: { custom: vi.fn() },
+			sessionManager: {},
 			mode: "tui",
 		})
 
@@ -661,6 +716,32 @@ describe("questionnaire environment behavior", () => {
 			ctx,
 		)
 		expect(ui.confirm).toHaveBeenCalled()
+		expect(ui.custom).not.toHaveBeenCalled()
+	})
+
+	it("drops a cancelled questionnaire waiting behind a permission prompt", async () => {
+		const tool = registeredQuestionnaireTool()
+		const { ctx, ui } = makeCtx("tui")
+		let dismiss!: () => void
+		const approval = sessionPromptQueue(ctx.sessionManager).enqueue(
+			() =>
+				new Promise<void>((resolve) => {
+					dismiss = resolve
+				}),
+		)
+		const abort = new AbortController()
+		const pending = tool.execute(
+			"q",
+			{ questions: [{ id: "ship", type: "confirm", prompt: "Ship it?" }] },
+			abort.signal,
+			undefined,
+			ctx,
+		)
+		expect(ui.custom).not.toHaveBeenCalled()
+		abort.abort(new Error("Turn stopped"))
+		await expect(pending).rejects.toThrow("Turn stopped")
+		dismiss()
+		await approval
 		expect(ui.custom).not.toHaveBeenCalled()
 	})
 

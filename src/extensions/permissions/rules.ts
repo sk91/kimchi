@@ -1,4 +1,5 @@
 import micromatch from "micromatch"
+import type { LoadedConfig } from "./config.js"
 import {
 	bashSegmentForms,
 	extractBashProgram,
@@ -28,6 +29,21 @@ export function parseRules(strings: string[], behavior: RuleBehavior, source: Ru
 
 export function stringifyRule(rule: Rule): string {
 	return rule.content === undefined ? rule.toolName : `${rule.toolName}(${rule.content})`
+}
+
+/** Compile the effective file-selected rules, or preserve the ordinary merged sources. */
+export function compileConfigRules(loaded: LoadedConfig): Rule[] {
+	if (loaded.paths.cliOverride !== undefined) {
+		return [...parseRules(loaded.config.allow, "allow", "cli"), ...parseRules(loaded.config.deny, "deny", "cli")]
+	}
+	return [
+		...parseRules(loaded.allowBySource.local, "allow", "local"),
+		...parseRules(loaded.allowBySource.project, "allow", "project"),
+		...parseRules(loaded.allowBySource.user, "allow", "user"),
+		...parseRules(loaded.denyBySource.local, "deny", "local"),
+		...parseRules(loaded.denyBySource.project, "deny", "project"),
+		...parseRules(loaded.denyBySource.user, "deny", "user"),
+	]
 }
 
 const BASH_TOOL = "bash"
@@ -107,10 +123,11 @@ export function matchBashRule(pattern: string, command: string, behavior: RuleBe
 // with exact spacing/quotes still match) plus each segment's canonical form
 // (env-stripped — see bashSegmentForms), which catches a denied program hidden
 // behind a pipe (`echo x | curl evil`). Over-matching a deny is safe;
-// under-matching is the hole we are closing. This is not a complete sandbox —
-// it inherits parseCommandSegments' limits (command substitution and
-// path-qualified program names are not normalized); isHardBlockedBash and the
-// classifier are the other layers.
+// under-matching is the hole we are closing. This is not a complete sandbox:
+// bashSegmentForms also checks nested commands, and splits the raw text
+// loosely when the parser refuses a command. Path-qualified program names are
+// not normalized. isHardBlockedBash and the classifier are the other
+// layers.
 function matchBashDeny(pat: string, command: string): boolean {
 	return [command.trim(), ...bashSegmentForms(command)].some((c) => matchOne(pat, c))
 }

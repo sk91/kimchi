@@ -20,6 +20,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs"
@@ -27,7 +28,6 @@ import { createRequire } from "node:module"
 import { platform, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { applyTemplateFixes, TEMPLATE_FIX_ANCHORS } from "./export-template-fixes.js"
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), "..")
 const piAgentDist = join(projectRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist")
@@ -60,26 +60,6 @@ cpSync(exportHtmlSrc, exportHtmlDest, {
 	recursive: true,
 	filter: (src) => !exportHtmlSkipSuffixes.some((suffix) => src.endsWith(suffix)),
 })
-
-// Post-process the staged export template: replace the three recursive tree
-// walkers (sortChildren, mapNodes, markActive) with iterative versions. Long
-// sessions form ~14k-deep parentId chains and the recursive walkers overflow
-// the browser call stack, leaving the export blank except for kimchi's
-// injected divs. Fail-soft (warn-and-skip on anchor drift so a pi-mono upgrade
-// never breaks the build); the vitest conformance test against the installed
-// upstream template is the drift tripwire that forces a human decision.
-const templateJsPath = join(exportHtmlDest, "template.js")
-const templateFixes = applyTemplateFixes(readFileSync(templateJsPath, "utf-8"))
-if (templateFixes.applied < TEMPLATE_FIX_ANCHORS.length || templateFixes.warnings.length > 0) {
-	console.warn(
-		`[copy-resources] export template fixes: applied ${templateFixes.applied}/${TEMPLATE_FIX_ANCHORS.length} — ` +
-			"recursive tree walkers may still overflow the browser stack on long sessions",
-	)
-	for (const warning of templateFixes.warnings) {
-		console.warn(`[copy-resources] ${warning}`)
-	}
-}
-writeFileSync(templateJsPath, templateFixes.js, "utf-8")
 
 // Post-process export HTML template to inject the kimchi version number.
 const pkg = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf-8"))
@@ -116,6 +96,14 @@ for (const file of kimchiThemeFiles) {
 
 if (!isDev) {
 	cpSync(join(projectRoot, "package.json"), join(projectRoot, "dist", "share", "kimchi", "package.json"))
+
+	// Built dist JS loads these files through distWasmPath in bash-parser.ts.
+	// The compiled binary uses embedded copies instead.
+	const requireFrom = createRequire(join(projectRoot, "package.json"))
+	const treeSitterDest = join(projectRoot, "dist", "share", "kimchi", "tree-sitter")
+	mkdirSync(treeSitterDest, { recursive: true })
+	cpSync(requireFrom.resolve("web-tree-sitter/web-tree-sitter.wasm"), join(treeSitterDest, "web-tree-sitter.wasm"))
+	cpSync(requireFrom.resolve("tree-sitter-bash/tree-sitter-bash.wasm"), join(treeSitterDest, "tree-sitter-bash.wasm"))
 
 	// Stage bundled skills (resources/skills) so the central skill-root
 	// resolver finds them via resolveAuxiliaryFilesDir in the compiled binary.
@@ -158,6 +146,18 @@ function cleanup(dir) {
 		rmSync(dir, { recursive: true, force: true })
 	} catch {
 		// ignore — the OS reclaims temp dirs
+	}
+}
+
+// Copy by rename, so a test run reading the file while another run regenerates it
+// (tests/setup/generated-resources.ts) sees the old file or the new one, never a partial one.
+function copyIntoPlace(src, dest) {
+	const tmp = `${dest}.${process.pid}.tmp`
+	try {
+		cpSync(src, tmp)
+		renameSync(tmp, dest)
+	} finally {
+		rmSync(tmp, { force: true })
 	}
 }
 
@@ -231,7 +231,7 @@ function bundleSkillCli({ skill, entry, deps, rewriteJszip = false }) {
 		execFileSync("bun", ["build", stagedEntry, "--target=node", "--format=esm", "--outfile", stagedOut], {
 			stdio: "inherit",
 		})
-		cpSync(stagedOut, cliDest)
+		copyIntoPlace(stagedOut, cliDest)
 		return cliDest
 	} finally {
 		cleanup(staging)
@@ -260,7 +260,7 @@ const pdfCliDest = bundleSkillCli({
 	const wasmSrc = realpathSync(requireFrom.resolve("@hyzyla/pdfium/pdfium.wasm"))
 	const wasmDest = join(dirname(pdfCliDest), "pdfium.wasm")
 	if (resolve(wasmSrc) !== resolve(wasmDest)) {
-		cpSync(wasmSrc, wasmDest)
+		copyIntoPlace(wasmSrc, wasmDest)
 	}
 }
 
@@ -316,7 +316,7 @@ try {
 	execFileSync("bun", ["build", stagedEntry, "--target=node", "--format=esm", "--minify", "--outfile", stagedOut], {
 		stdio: "inherit",
 	})
-	cpSync(stagedOut, validatorDest)
+	copyIntoPlace(stagedOut, validatorDest)
 } finally {
 	// Best-effort: cleanup must never mask a build error or fail the build once
 	// the bundle is in place — a stale temp dir is the accepted worst case.

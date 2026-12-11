@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const {
 	authMock,
+	probeAuthMock,
 	verifyApiKeyMock,
 	listWorkspacesMock,
 	deleteWorkspaceMock,
@@ -18,6 +19,7 @@ const {
 	runSyncArgsMock,
 } = vi.hoisted(() => ({
 	authMock: vi.fn(),
+	probeAuthMock: vi.fn(),
 	verifyApiKeyMock: vi.fn(),
 	listWorkspacesMock: vi.fn(),
 	deleteWorkspaceMock: vi.fn(),
@@ -35,6 +37,7 @@ const {
 
 vi.mock("../../../sandbox/cloud/auth.js", () => ({
 	authenticateWorkspace: authMock,
+	authenticateWorkspaceProbe: probeAuthMock,
 	createOrUpdateWorkspace: createOrUpdateWorkspaceMock,
 }))
 vi.mock("../../../sandbox/cloud/keys.js", () => ({ verifyApiKey: verifyApiKeyMock }))
@@ -126,11 +129,12 @@ function makeUi(): ExtensionUIContext & {
 function makeCtx(over: Partial<TeleportContext> = {}): { ctx: TeleportContext; ui: ReturnType<typeof makeUi> } {
 	const ui = makeUi()
 	const ctx: TeleportContext = {
-		apiKey: "test-key",
+		credentials: { token: "test-key" },
 		endpoint: "https://api.example.com",
 		cwd: "/work/proj",
 		ui,
 		signal: undefined,
+		mode: "tui",
 		...over,
 	}
 	return { ctx, ui }
@@ -177,6 +181,7 @@ function workspaceNode(over: Partial<RemoteWorkspaceNode> = {}): RemoteWorkspace
 
 beforeEach(() => {
 	authMock.mockReset().mockResolvedValue(CREDS)
+	probeAuthMock.mockReset().mockResolvedValue(CREDS)
 	verifyApiKeyMock.mockReset().mockResolvedValue({ organizationId: "org-1", userId: "user-1" })
 	listWorkspacesMock.mockReset().mockResolvedValue([])
 	deleteWorkspaceMock.mockReset().mockResolvedValue(undefined)
@@ -236,20 +241,43 @@ describe("buildTree", () => {
 			session({ name: "rpc", agentMode: "RPC" }), // filtered out
 		])
 		const { ctx } = makeCtx()
-		const nodes = await buildTree([ws("w-1", "alpha")], ctx, "proj")
+		const nodes = await buildTree([ws("w-1", "alpha")], ctx)
 		expect(nodes).toHaveLength(1)
 		expect(nodes[0]?.unreachable).toBe(false)
 		expect(nodes[0]?.row.sessionCount).toBe(1)
 		expect(nodes[0]?.sessions.map((s) => s.sessionName)).toEqual(["v-1"])
 	})
 
+	it("uses read-only authentication and skips hibernated and archived workspaces", async () => {
+		const hibernated = { ...ws("w-2", "beta"), status: "hibernated" as const }
+		const archived = { ...ws("w-3", "gamma"), status: "archived" as const }
+		const { ctx } = makeCtx()
+		const nodes = await buildTree([ws("w-1", "alpha"), hibernated, archived], ctx)
+
+		expect(probeAuthMock).toHaveBeenCalledTimes(1)
+		expect(probeAuthMock).toHaveBeenCalledWith("w-1", ctx.credentials, { endpoint: ctx.endpoint })
+		expect(authMock).not.toHaveBeenCalled()
+		expect(listSessionsMock).toHaveBeenCalledTimes(1)
+
+		for (const [id, status] of [
+			["w-2", "hibernated"],
+			["w-3", "archived"],
+		]) {
+			const inactive = nodes.find((n) => n.row.id === id)
+			expect(inactive?.row.status).toBe(status)
+			expect(inactive?.row.sessionCount).toBe("?")
+			expect(inactive?.sessions).toEqual([])
+			expect(inactive?.unreachable).toBe(false)
+		}
+	})
+
 	it("marks a workspace unreachable when listing sessions fails", async () => {
-		authMock.mockImplementation(async (id: string) => {
+		probeAuthMock.mockImplementation(async (id: string) => {
 			if (id === "w-2") throw new Error("nope")
 			return CREDS
 		})
 		const { ctx } = makeCtx()
-		const nodes = await buildTree([ws("w-1", "alpha"), ws("w-2", "beta")], ctx, "proj")
+		const nodes = await buildTree([ws("w-1", "alpha"), ws("w-2", "beta")], ctx)
 		const beta = nodes.find((n) => n.row.id === "w-2")
 		expect(beta?.unreachable).toBe(true)
 		expect(beta?.row.sessionCount).toBe("?")
@@ -264,7 +292,6 @@ describe("buildTree", () => {
 				ws("ac0ca279-247b-4107-b553-7662e1725f5e", "gemini-check"),
 			],
 			ctx,
-			"proj",
 		)
 		expect(nodes[0]?.row.displayName).toBe("gemini-check-23d3a753")
 		expect(nodes[1]?.row.displayName).toBe("gemini-check-ac0ca279")
@@ -272,7 +299,7 @@ describe("buildTree", () => {
 
 	it("keeps the raw name when workspace names are unique", async () => {
 		const { ctx } = makeCtx()
-		const nodes = await buildTree([ws("w-1", "alpha"), ws("w-2", "beta")], ctx, "proj")
+		const nodes = await buildTree([ws("w-1", "alpha"), ws("w-2", "beta")], ctx)
 		expect(nodes[0]?.row.displayName).toBe("alpha")
 		expect(nodes[1]?.row.displayName).toBe("beta")
 	})
@@ -282,7 +309,6 @@ describe("buildTree", () => {
 		const nodes = await buildTree(
 			[{ ...ws("w-1", "alpha"), cpuMillicores: 1500, ramBytes: 6442450944, pvcSizeBytes: 21474836480 }],
 			ctx,
-			"proj",
 		)
 		expect(nodes[0]?.row).toMatchObject({
 			cpuMillicores: 1500,
@@ -293,7 +319,7 @@ describe("buildTree", () => {
 
 	it("leaves resource fields undefined on workspace rows when the server omits them", async () => {
 		const { ctx } = makeCtx()
-		const nodes = await buildTree([ws("w-1", "alpha")], ctx, "proj")
+		const nodes = await buildTree([ws("w-1", "alpha")], ctx)
 		expect(nodes[0]?.row.cpuMillicores).toBeUndefined()
 		expect(nodes[0]?.row.ramBytes).toBeUndefined()
 		expect(nodes[0]?.row.pvcSizeBytes).toBeUndefined()
@@ -302,7 +328,7 @@ describe("buildTree", () => {
 
 describe("runRemoteSessions", () => {
 	it("refuses without an API key", async () => {
-		const { ctx } = makeCtx({ apiKey: undefined })
+		const { ctx } = makeCtx({ credentials: { token: "" } })
 		await expect(runRemoteSessions("", ctx)).rejects.toBeInstanceOf(TeleportRefusal)
 	})
 
@@ -352,7 +378,7 @@ describe("runRemoteSessions", () => {
 		const { ctx, ui } = makeCtx()
 		ui.input.mockResolvedValue("renamed")
 		await runRemoteSessions("", ctx)
-		expect(createOrUpdateWorkspaceMock).toHaveBeenCalledWith("org-1", "w-1", "test-key", "renamed", {
+		expect(createOrUpdateWorkspaceMock).toHaveBeenCalledWith("org-1", "w-1", ctx.credentials, "renamed", {
 			endpoint: "https://api.example.com",
 		})
 		expect(pickRemoteSessionsMock).toHaveBeenCalledTimes(2)
@@ -369,7 +395,7 @@ describe("runRemoteSessions", () => {
 		const { ctx, ui } = makeCtx()
 		ui.confirm.mockResolvedValue(true)
 		await runRemoteSessions("", ctx)
-		expect(deleteWorkspaceMock).toHaveBeenCalledWith("org-1", "w-1", "test-key", {
+		expect(deleteWorkspaceMock).toHaveBeenCalledWith("org-1", "w-1", ctx.credentials, {
 			endpoint: "https://api.example.com",
 		})
 		expect(pickRemoteSessionsMock).toHaveBeenCalledTimes(2)
@@ -625,13 +651,13 @@ describe("runRemoteSessions", () => {
 		const quotaArg = pickRemoteSessionsMock.mock.calls[0][2]
 		await expect(quotaArg).resolves.toBe(quota)
 		expect(getQuotaUsageMock).toHaveBeenCalledWith(
-			ctx.apiKey,
+			ctx.credentials,
 			expect.objectContaining({ endpoint: ctx.endpoint, orgId: "org-1" }),
 		)
 		// The cached ids are also shared with the refresh loop's list call so
 		// listWorkspaces skips its own duplicate verifyKey round-trip.
 		expect(listWorkspacesMock).toHaveBeenCalledWith(
-			ctx.apiKey,
+			ctx.credentials,
 			expect.objectContaining({ orgId: "org-1", userId: "user-1" }),
 		)
 	})

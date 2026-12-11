@@ -19,6 +19,9 @@ import { afterAll, beforeAll } from "vitest"
 
 const nodeRequire = createRequire(import.meta.url)
 
+// Smoke tests do not exercise the built-in gateway; keep them off the real control plane.
+process.env.KIMCHI_E2E_DISABLE_BUILTIN_GATEWAY = "1"
+
 export const BINARY_PATH = resolve("dist/bin/kimchi")
 export const PACKAGE_DIR = resolve("dist/share/kimchi")
 
@@ -111,6 +114,11 @@ export function getAgentDir(): string {
 	return join(getTempHome(), ".config", "kimchi", "harness")
 }
 
+/** Base URL of the fake model server, for runs that point KIMCHI_BASE_URL at it. */
+export function getModelServerUrl(): string {
+	return modelServerUrl
+}
+
 /**
  * Ensure the agent config dir exists and return its path.
  */
@@ -170,6 +178,7 @@ export function runBinary(opts: RunBinaryOptions = {}): SpawnSyncReturns<string>
 			PATH: process.env.PATH,
 			HOME: home,
 			PI_PACKAGE_DIR: PACKAGE_DIR,
+			KIMCHI_E2E_DISABLE_BUILTIN_GATEWAY: "1",
 			// Forward vitest's marker: KIMCHI_E2E_* seams (readE2eSeam) fire only
 			// under a test harness — production binaries must never see them.
 			...(process.env.VITEST !== undefined ? { VITEST: process.env.VITEST } : {}),
@@ -254,6 +263,7 @@ export function spawnInteractive(opts: RunInteractiveOptions = {}): InteractiveS
 			PI_PACKAGE_DIR: PACKAGE_DIR,
 			TERM: "xterm-256color",
 			KIMCHI_API_KEY: "smoke-test-dummy",
+			KIMCHI_E2E_DISABLE_BUILTIN_GATEWAY: "1",
 			// Forward vitest's marker: KIMCHI_E2E_* seams (readE2eSeam) fire only
 			// under a test harness — production binaries must never see them.
 			...(process.env.VITEST !== undefined ? { VITEST: process.env.VITEST } : {}),

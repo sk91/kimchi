@@ -16,9 +16,10 @@ const notifies: Array<{ msg: string; level: string }> = []
 
 function makeCtx(): TeleportContext {
 	return {
-		apiKey: "k",
+		credentials: { token: "k" },
 		cwd: "/work",
 		signal: undefined,
+		mode: "tui",
 		ui: {
 			notify: (msg: string, level: string) => {
 				notifies.push({ msg, level })

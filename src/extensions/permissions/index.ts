@@ -1,7 +1,8 @@
-import { basename, extname, resolve } from "node:path"
-import { Type } from "@earendil-works/pi-ai"
+import { lstat, realpath } from "node:fs/promises"
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path"
 import type { ExtensionAPI, ExtensionContext, InlineExtension, ToolCallEvent } from "@earendil-works/pi-coding-agent"
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui"
+import { Type } from "typebox"
 import { RST_FG, resolvedSemanticFg } from "../../ansi.js"
 import { getParsedCliArgs } from "../../cli-args.js"
 import { FermentEventStore } from "../../ferment/event-store.js"
@@ -30,6 +31,8 @@ import {
 import * as PromptSupplementRegistry from "../../shared/planning/prompt-supplement-registry.js"
 import { getToolsForProfile, SUBMIT_PLAN_TOOL_NAME } from "../../shared/planning/tool-catalog.js"
 import * as ToolProfileManager from "../../shared/planning/tool-profile-manager.js"
+import { isCoordinatorReviewOrchestrationTool } from "../../shared/review-orchestration-tools.js"
+import { isReviewResultSubmissionToolName } from "../../shared/review-submissions.js"
 import { resolveBundledSkillsDir } from "../../shared/skill-discovery/resolve-skill-roots.js"
 import { notifyUser } from "../../utils/notify-user.js"
 import { isInSandboxCluster } from "../../utils/sandbox.js"
@@ -40,6 +43,7 @@ import {
 	runOutsideWorkerContext,
 } from "../agent-worker-context.js"
 import { WORKER_REPORT_TOOL_NAME } from "../agents/worker-report.js"
+import { resolveToolPath } from "../artifacts/paths.js"
 import { BASH_CONTROL_TOOL_NAME } from "../bash-background/bash-control-tool.js"
 import { readE2eSeam } from "../e2e-seam.js"
 import { createFerment } from "../ferment/create.js"
@@ -71,6 +75,7 @@ import { FERMENT_V2_RESOURCE_ID, FERMENT_V2_TOOL_NAMES } from "../ferment-v2/con
 import { buildApprovedPlanObjective, getFermentV2PlanExecutor } from "../ferment-v2/plan-executor.js"
 import { createBlockedDialogActivity, withBlocked } from "../herdr-events.js"
 import { isIdeConnected } from "../ide-adapter/index.js"
+import { isPathWithin } from "../lsp/utils.js"
 import { decideAutoMcpCall } from "../mcp/auto-policy.js"
 import { shouldSuppressFermentModeTools } from "../print-mode.js"
 import { createSystemPromptBlocks } from "../prompt-construction/index.js"
@@ -88,7 +93,7 @@ import { markHarnessSteer } from "../steer-marker.js"
 import { CONFIRM_TODOS_TOOL_NAME, TODO_TOOL_NAMES } from "../todos/tool.js"
 import { getWorkId, saveToolPlan, tryWorkAttribution } from "../work-attribution.js"
 import { isDocCliCommand, isReadOnlyDocCliCommand, isUnderBundledSkillsDir } from "./bundled-skill-cli.js"
-import { classifyToolCallViaBreaker } from "./classifier-breaker.js"
+import { type BreakerOutcome, classifyToolCallViaBreaker } from "./classifier-breaker.js"
 import {
 	CLASSIFIER_RECOVERED_NOTICE,
 	CLASSIFIER_UNAVAILABLE_PROMPT_SUBTITLE,
@@ -113,8 +118,11 @@ import {
 import { createEscalatedTerminalInteraction, type EscalatedPromptResult } from "./escalated-interaction.js"
 import { flagModeFromOptions, resolveMode } from "./mode.js"
 import {
+	clearInitialPermissionMode,
 	getPermissionMode,
+	type InitialPermissionModeRegistration,
 	persistPermissionModeIfChanged,
+	recordInitialPermissionMode,
 	resolveInitialPermissionModeDetailed,
 	setPermissionMode,
 } from "./mode-controller.js"
@@ -129,8 +137,13 @@ import {
 	registerParentSurface,
 	unregisterParentSurface,
 } from "./parent-surface-registry.js"
-import { PERMISSION_EVENTS, type PermissionDecision } from "./permissions-events.js"
 import {
+	PERMISSION_EVENTS,
+	type PermissionDecision,
+	type PermissionDecisionSourceDetail,
+} from "./permissions-events.js"
+import {
+	clampMode,
 	getAllowedModes,
 	hasExecutableMode,
 	hasOrgPolicyRestrictions,
@@ -139,7 +152,7 @@ import {
 	releaseTargetForPlanApproval,
 } from "./policy.js"
 import { getPermissionPolicySource, registerPermissionPolicySource } from "./policy-source-registry.js"
-import { PromptQueue } from "./prompt-queue.js"
+import { PromptQueue, sessionPromptQueue } from "./prompt-queue.js"
 import {
 	type EscalatedCallStatus,
 	MODE_CHANGED_ABORT_ERROR,
@@ -157,18 +170,35 @@ import {
 	terminalPrompter,
 	withWorkingHidden,
 } from "./prompts.js"
-import { evaluateRules, parseRules, stringifyRule } from "./rules.js"
+import { routeApproval, routeQuestionnaire } from "./requester-registry.js"
+import { compileConfigRules, evaluateRules, parseRules, stringifyRule } from "./rules.js"
 import { SessionMemory } from "./session-memory.js"
 import { canPromptThroughSession, resolveSessionPermissionPrompter } from "./session-prompter-registry.js"
 import {
+	executableName,
+	hasHiddenShellEffects,
 	isCompoundCommand,
+	isDeviceSinkRedirectTarget,
 	isHardBlockedBash,
+	isOutputRedirectOperator,
 	isReadOnlyBashCommand,
 	isReadOnlyTool,
+	isStaticRedirectWord,
+	matchesVersionedExecutable,
+	parseCommandSegments,
+	SHELL_EVALUATORS,
 	splitCompoundCommand,
 } from "./taxonomy.js"
 import { emitOutcomeDecision, emitToolDecision, ruleSourceDetail } from "./tool-decision-emitter.js"
-import type { ModeChangeReason, PermissionMode, PermissionModeState, RiskScore, Rule, RuleSource } from "./types.js"
+import type {
+	ModeChangeReason,
+	PermissionMode,
+	PermissionModeState,
+	RiskScore,
+	Rule,
+	RuleSource,
+	WorkerWorkspaceRoots,
+} from "./types.js"
 
 /**
  * Check whether a file path is within .kimchi/plans/ relative to cwd.
@@ -228,6 +258,11 @@ const BUILTIN_ALLOW_TOOL_NAMES = [
 	"codemode",
 	"get_subagent_result",
 	"steer_subagent",
+	// Like steer_subagent, a message changes nothing here; the receiving
+	// session gates whatever it does with its own permission mode.
+	"message_agent",
+	// A watch only asks another session for one notice when its work ends.
+	"watch_session",
 	// Plan-review control plane: writes the plan artifact and opens the review
 	// flow — there is nothing for permissions to gate here.
 	SUBMIT_PLAN_TOOL_NAME,
@@ -271,6 +306,234 @@ function canPrompt(ctx: ExtensionContext, worker = false): boolean {
 	if (canPromptThroughSession(ctx)) return true
 	if (worker || isAgentWorker()) return false
 	return ctx.hasUI
+}
+
+/** Shared classifier fast path; consent-based acceptance has separate guards. */
+function canClassifierSafeVerdictSkipPrompt(mode: PermissionMode, promptAvailable: boolean): boolean {
+	return mode === "auto" || !promptAvailable
+}
+
+function isWithinWorkerCwd(cwd: string, candidate: string): boolean {
+	const remainder = relative(cwd, candidate)
+	return remainder === "" || (!isAbsolute(remainder) && remainder !== ".." && !remainder.startsWith(`..${sep}`))
+}
+
+const PATH_EXPORT_PREFIX = /^\s*export\s+PATH=('[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s;&|<>()`"'\\\n]+)\s*&&\s*/
+
+/** Strip only simple PATH exports before the scoped command. Other exports and
+ * substitutions keep the ordinary fail-closed path. The classifier still sees
+ * and judges the original command, including the chosen toolchain. */
+function stripLeadingPathExports(command: string): string | null {
+	let remaining = command
+	while (/^\s*export\b/.test(remaining)) {
+		const match = PATH_EXPORT_PREFIX.exec(remaining)
+		const value = match?.[1]
+		if (!match || !value || value.includes("`") || value.includes("$(")) return null
+		const unquoted = !value.startsWith("'") && !value.startsWith('"')
+		const withoutPathReferences = value.replace(/\$\{PATH\}|\$PATH(?![A-Za-z0-9_])/g, "")
+		if (unquoted && /[{}*?[~]/.test(withoutPathReferences)) return null
+		if (withoutPathReferences.includes("$")) return null
+		remaining = remaining.slice(match[0].length)
+	}
+	return remaining
+}
+
+/** Resolve a destination through symlinks. Missing components are appended to
+ * the nearest existing ancestor's real path; dangling symlinks and every other
+ * filesystem error fail closed. */
+async function canonicalizeDestination(target: string): Promise<string | undefined> {
+	let ancestor = target
+	const missing: string[] = []
+	while (true) {
+		try {
+			await lstat(ancestor)
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") return undefined
+			const parent = dirname(ancestor)
+			if (parent === ancestor) return undefined
+			missing.unshift(basename(ancestor))
+			ancestor = parent
+			continue
+		}
+		try {
+			return resolve(await realpath(ancestor), ...missing)
+		} catch {
+			return undefined
+		}
+	}
+}
+
+const INTERPRETER_FAMILIES = {
+	deno: ["deno"],
+	javascript: ["node", "nodejs", "bun"],
+	perl: ["perl"],
+	php: ["php"],
+	python: ["python"],
+	ruby: ["ruby"],
+	shell: SHELL_EVALUATORS,
+} as const
+const MAX_INSTALL_EVAL_DEPTH = 3
+
+type InterpreterFamily = keyof typeof INTERPRETER_FAMILIES
+
+const BUN_PACKAGE_MANAGER_SUBCOMMANDS = new Set(["add", "install"])
+const INTERPRETER_EVALUATION_FLAGS: Record<Exclude<InterpreterFamily, "deno">, readonly string[]> = {
+	javascript: ["-e", "--eval", "-p", "--print"],
+	perl: ["-e", "-E"],
+	php: ["-r", "--run"],
+	python: ["-c"],
+	ruby: ["-e"],
+	shell: ["-c"],
+}
+
+/** A numeric suffix that we do not recognize is not a new safe interpreter:
+ * re-check it without consent rather than guessing which flags it accepts. */
+function classifyInterpreter(executable: string): InterpreterFamily | "unknown" | undefined {
+	for (const [family, basenames] of Object.entries(INTERPRETER_FAMILIES) as Array<
+		[InterpreterFamily, readonly string[]]
+	>) {
+		if (matchesVersionedExecutable(executable, basenames)) return family
+		if (
+			basenames.some((basename) => executable.startsWith(basename) && /^\d/.test(executable[basename.length] ?? ""))
+		) {
+			return "unknown"
+		}
+	}
+	return undefined
+}
+
+/** Return a payload only for the simple forms whose nested command can be
+ * parsed without guessing at interpreter flags. Other forms fail closed. */
+function nestedShellCommand(tokens: readonly string[]): string | undefined {
+	if (tokens[0] === "eval" && tokens.length > 1) return tokens.slice(1).join(" ")
+	if (
+		matchesVersionedExecutable(executableName(tokens[0] ?? ""), SHELL_EVALUATORS) &&
+		tokens[1] === "-c" &&
+		tokens.length === 3
+	) {
+		return tokens[2]
+	}
+	return undefined
+}
+
+function hasUnsupportedInterpreterEvaluation(tokens: readonly string[]): boolean {
+	return tokens.some((token, index) => {
+		const executable = executableName(token)
+		const args = tokens.slice(index + 1)
+		if (executable === "eval") return true
+		// env -S/--split-string hides the interpreter and its flags in one word.
+		// Other env options can likewise change execution; do not guess them.
+		if (executable === "env") return args.some((arg) => arg.startsWith("-"))
+		const family = classifyInterpreter(executable)
+		if (family === "unknown") return true
+		if (family === undefined) return false
+		if (family === "deno") return args[0] === "eval"
+		// Package-operation flags belong to the package manager, not Bun's JS
+		// interpreter. Other interpreters check only their actual inline-eval forms.
+		if (executable === "bun" && BUN_PACKAGE_MANAGER_SUBCOMMANDS.has(args[0] ?? "")) return false
+		return args.some((arg) =>
+			INTERPRETER_EVALUATION_FLAGS[family].some((flag) => arg === flag || arg.startsWith(`${flag}=`)),
+		)
+	})
+}
+
+/**
+ * Consent can remove a prompt only for a simple shell call whose execution cwd
+ * and command paths stay under the canonical checkout root. Output redirects
+ * may use any host-authorized root or an exact device sink; anything harder to
+ * prove keeps the ordinary prompt or headless block. This is defense-in-depth,
+ * not a shell sandbox.
+ */
+async function hasDeterministicUserApprovalScope(
+	toolName: string,
+	input: Record<string, unknown>,
+	cwd: string,
+	workspaceRoots?: WorkerWorkspaceRoots,
+	depth = 0,
+): Promise<boolean> {
+	if (toolName !== "bash" || typeof input.command !== "string" || depth >= MAX_INSTALL_EVAL_DEPTH) return false
+	// Newlines can execute a separate command outside the parsed install prefix,
+	// and a final backslash leaves shell parsing incomplete. Keep consent static.
+	if (/[\r\n]/.test(input.command) || input.command.endsWith("\\")) return false
+	const checkoutRoot = resolve(cwd, workspaceRoots?.checkoutRoot ?? cwd)
+	const outputRoots = (workspaceRoots?.outputRoots ?? []).map((root) => resolve(cwd, root))
+	const roots = [checkoutRoot, ...outputRoots]
+	const executionCwd = input.cwd === undefined ? cwd : typeof input.cwd === "string" ? resolve(cwd, input.cwd) : null
+	if (!executionCwd || !isWithinWorkerCwd(checkoutRoot, executionCwd)) return false
+	const command = stripLeadingPathExports(input.command)
+	if (command === null) return false
+	const segments = parseCommandSegments(command)
+	if (segments.length !== 1) return false
+	const segment = segments[0]
+	if (!segment || segment.tokens.length === 0 || segment.env.length > 0) return false
+	if (segment.expansion.param || segment.expansion.brace || segment.expansion.globs.length > 0) return false
+	if (["cd", "pushd", "popd"].includes(segment.tokens[0] ?? "")) return false
+	const hasAttachedShortOption = segment.tokens.some(
+		(token) =>
+			token.startsWith("-") &&
+			!token.startsWith("--") &&
+			(token.includes("=") || (token.length > 2 && /^-[A-Za-z][^=]/.test(token))),
+	)
+	if (hasAttachedShortOption) return false
+	const isScopedPath = (value: string, scopedRoots: readonly string[]): boolean => {
+		if (value.startsWith("~") || value.split(/[\\/]/).includes("..")) return false
+		return !isAbsolute(value) || scopedRoots.some((root) => isWithinWorkerCwd(root, resolve(value)))
+	}
+	const commandTokenValue = (token: string): string =>
+		token.startsWith("--") && token.includes("=") ? token.slice(token.indexOf("=") + 1) : token
+	const tokensAreScoped = segment.tokens.every((token) => isScopedPath(commandTokenValue(token), [checkoutRoot]))
+	if (!tokensAreScoped) return false
+	const nestedCommand = nestedShellCommand(segment.tokens)
+	if (nestedCommand === undefined && hasUnsupportedInterpreterEvaluation(segment.tokens)) return false
+	if (
+		nestedCommand !== undefined &&
+		!(await hasDeterministicUserApprovalScope(
+			toolName,
+			{ ...input, command: nestedCommand },
+			cwd,
+			workspaceRoots,
+			depth + 1,
+		))
+	) {
+		return false
+	}
+	let realCheckoutRoot: string
+	let realOutputRoots: string[]
+	try {
+		realCheckoutRoot = await realpath(checkoutRoot)
+		realOutputRoots = await Promise.all(outputRoots.map((root) => realpath(root)))
+	} catch {
+		return false
+	}
+	let realExecutionCwd: string
+	try {
+		realExecutionCwd = await realpath(executionCwd)
+	} catch {
+		return false
+	}
+	if (!isWithinWorkerCwd(realCheckoutRoot, realExecutionCwd)) return false
+	// A nested payload was checked as command text above, not as a pathname.
+	// Only the outer interpreter executable remains to canonicalize here.
+	const pathTokens = nestedCommand === undefined ? segment.tokens : [segment.tokens[0] ?? ""]
+	for (const token of pathTokens) {
+		const tokenPath = resolve(realExecutionCwd, commandTokenValue(token))
+		const realTokenPath = await canonicalizeDestination(tokenPath)
+		if (realTokenPath === undefined || !isWithinWorkerCwd(realCheckoutRoot, realTokenPath)) return false
+	}
+	const realRoots = [realCheckoutRoot, ...realOutputRoots]
+	for (const op of segment.ops) {
+		if (op.op === ">&") {
+			if (op.target === "-") return false
+			if (op.target !== undefined && /^\d+$/.test(op.target)) continue
+		}
+		if (!isOutputRedirectOperator(op.op) || !op.target || !op.targetWord) return false
+		if (!isStaticRedirectWord(op.targetWord)) return false
+		if (isDeviceSinkRedirectTarget(op.target)) continue
+		if (!isScopedPath(op.target, roots)) return false
+		const target = await canonicalizeDestination(resolve(executionCwd, op.target))
+		if (target === undefined || !realRoots.some((root) => isWithinWorkerCwd(root, target))) return false
+	}
+	return true
 }
 
 function resolvePrompter(ctx: ExtensionContext, worker = false): ToolPermissionPrompter | undefined {
@@ -321,6 +584,16 @@ export interface WorkerPermissionsOptions extends PermissionsExtensionOptions {
 	 * that they never prompt. Defaults to asking.
 	 */
 	askParent?: boolean
+	/** Fixed mode for this worker only; parent mode changes and session persistence are untouched. */
+	modeOverride?: PermissionModeState
+	/** Trusted-host facts about explicit user approvals and their scope, supplied to the classifier. */
+	userApprovals?: readonly string[]
+	/**
+	 * Host-controlled roots for this worker. Ordinary classifier decisions treat
+	 * all roots as project-local; consent-backed install execution stays checkout-scoped
+	 * and uses additional roots only for output redirects. Relative roots resolve against its cwd.
+	 */
+	workspaceRoots?: WorkerWorkspaceRoots
 }
 
 type GateOptions = ({ role: "main" } & PermissionsExtensionOptions) | ({ role: "worker" } & WorkerPermissionsOptions)
@@ -352,8 +625,26 @@ export function createWorkerPermissionsExtension(options: WorkerPermissionsOptio
 	return (pi) => registerPermissions(pi, { ...options, role: "worker" })
 }
 
+function isRegisteredReviewResultSubmission(pi: ExtensionAPI, toolName: string): boolean {
+	return isReviewResultSubmissionToolName(toolName) && ToolProfileManager.isProviderReadOnlyTool(pi, toolName)
+}
+
+function isRegisteredReviewOrchestrationTool(pi: ExtensionAPI, toolName: string): boolean {
+	return isCoordinatorReviewOrchestrationTool(pi, toolName)
+}
+
 function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 	const isWorker = options.role === "worker"
+	const configuredModeOverride = options.role === "worker" ? options.modeOverride : undefined
+	// Every worker-mode entry point applies org policy, including exported factory callers.
+	const modeOverride = configuredModeOverride
+		? { ...configuredModeOverride, mode: clampMode(configuredModeOverride.mode) }
+		: undefined
+	const userApprovals = options.role === "worker" ? options.userApprovals : undefined
+	const workspaceRoots = options.role === "worker" ? options.workspaceRoots : undefined
+	const classifierWorkspaceRoots = workspaceRoots
+		? [workspaceRoots.checkoutRoot, ...workspaceRoots.outputRoots]
+		: undefined
 	if (!isWorker) {
 		pi.registerFlag("plan", {
 			description: "Start in plan mode (read-only exploration).",
@@ -430,6 +721,51 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 		}
 	}
 
+	/** Emit health for a real classifier call, plus recovery and prompt notices. */
+	function reportClassifierHealth(
+		ctx: ExtensionContext,
+		outcome: BreakerOutcome,
+		candidates: Parameters<typeof classifierHealth>[1],
+		missingRefs: string[],
+		promptAvailable: boolean,
+	): void {
+		const { result, tripped, recovered, fromBreaker } = outcome
+		// Health events describe real classifier calls; a stored breaker failure
+		// is a cache hit, not a new failure.
+		if (!fromBreaker) {
+			const health = classifierHealth(result, candidates, missingRefs, ctx.signal)
+			if (health) {
+				pi.events.emit(health.channel, health.payload)
+				if (health.channel === PERMISSION_EVENTS.CLASSIFIER_DEGRADED) {
+					// A fallback model answered: informational, and it recurs on
+					// every call while a model ref is missing. Only the session
+					// that owns a UI shows it, once — a worker forwarding it would
+					// toast the parent on every subagent run.
+					if (ctx.hasUI && !classifierWarnings.has(health.notifyKey)) {
+						classifierWarnings.add(health.notifyKey)
+						reportClassifierNotice(ctx, health.message, "warning")
+					}
+				} else if (promptAvailable) {
+					// The health line is for the prompt path only: without a
+					// prompt the call is blocked below, and that notice names the
+					// cause — sending both would warn twice for one call. A trip
+					// warns every time; failures the breaker ignores (bad output,
+					// no candidates, no API key) warn once per session.
+					if (tripped) {
+						reportClassifierNotice(ctx, health.message, "warning")
+					} else if (!classifierWarnings.has(health.notifyKey)) {
+						classifierWarnings.add(health.notifyKey)
+						reportClassifierNotice(ctx, health.message, "warning")
+					}
+				}
+			}
+		}
+		if (recovered) {
+			// A probe succeeded and closed the breaker — say so once.
+			reportClassifierNotice(ctx, CLASSIFIER_RECOVERED_NOTICE, "info")
+		}
+	}
+
 	// Calls this worker asked its parent about. The parent's surface may keep
 	// a card for each of them; an entry stays until the parent has been told
 	// how the call ended.
@@ -467,6 +803,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 		input: Record<string, unknown>,
 		subtitle: string,
 		riskScore?: RiskScore,
+		signal?: AbortSignal,
 	): Promise<{ result: PromptOutcome } | undefined> {
 		if (options.role !== "worker" || options.askParent === false) return undefined
 		const requestPermission = getParentSurface(options.parentSessionId)?.requestPermission
@@ -488,7 +825,9 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 			const result = await handleConfirm(event, {
 				ctx,
 				pi,
+				input,
 				subtitle,
+				signal,
 				riskScore,
 				session,
 				activeAborts: activeAbortControllers,
@@ -496,7 +835,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 				allRules,
 				permissionMode,
 				worker: true,
-				promptQueue,
+				promptQueue: sessionPromptQueue(ctx.sessionManager),
 				prompter: { request: (request) => requestPermission({ ...request, origin }) },
 				// Keep the main session's option order. The parent TUI waits for
 				// an idle editor instead of relying on deny-first ordering.
@@ -520,6 +859,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 	let loaded: LoadedConfig = EMPTY_LOADED_CONFIG
 	let configRules: Rule[] = []
 	let currentCtx: ExtensionContext | undefined
+	let initialPermissionModeRegistration: InitialPermissionModeRegistration | undefined
 	// The bundled skills dir the binary ships — the dir the doc-cli route loads
 	// its staged CLI bundles from. Resolved per session; process-constant in
 	// practice. The doc-cli allow itself needs no anchor (the binary resolves
@@ -550,11 +890,6 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 	/** Associates each open permission prompt's abort controller with its tool
 	 *  call, so mode changes that dismiss prompts can be attributed per call. */
 	const activePromptToolCalls = new Map<AbortController, string>()
-	/** At most one permission prompt at a time in this session: pi keeps a
-	 *  single dialog slot, so a concurrent second prompt would silently
-	 *  replace the first and orphan its promise. Escalated subagent prompts
-	 *  (requestPermission on the session's registered sink) share the queue. */
-	const promptQueue = new PromptQueue()
 	const dialogActivity = isWorker
 		? undefined
 		: createBlockedDialogActivity(pi.events, () => permissionPromptDepth.get(pi.events) ?? 0)
@@ -581,14 +916,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 	// current user-input cycle so we can detect text-only turns (plan output).
 
 	function rebuildConfigRules(): void {
-		configRules = [
-			...parseRules(loaded.allowBySource.local, "allow", "local"),
-			...parseRules(loaded.allowBySource.project, "allow", "project"),
-			...parseRules(loaded.allowBySource.user, "allow", "user"),
-			...parseRules(loaded.denyBySource.local, "deny", "local"),
-			...parseRules(loaded.denyBySource.project, "deny", "project"),
-			...parseRules(loaded.denyBySource.user, "deny", "user"),
-		]
+		configRules = compileConfigRules(loaded)
 	}
 
 	/**
@@ -596,7 +924,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 	 */
 	function getRuntimePermissionMode(): PermissionModeState {
 		if (isWorker) {
-			return workerMode ?? resolveMode({ env: permissionsEnvFlag, config: loaded.config.defaultMode })
+			return modeOverride ?? workerMode ?? resolveMode({ env: permissionsEnvFlag, config: loaded.config.defaultMode })
 		}
 		const runtimeMode = currentCtx && getPermissionMode(currentCtx.sessionManager.getSessionId())
 		return resolveMode({
@@ -637,7 +965,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 		if (options.role !== "worker") return
 		const source = getPermissionPolicySource(options.parentSessionId)
 		if (source) {
-			workerMode = source.getMode()
+			workerMode = modeOverride ?? source.getMode()
 			workerRules = source.getRules()
 			loaded = source.getConfig()
 			workerDangerBypass = source.isDangerBypass()
@@ -650,7 +978,9 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 		session.addMany(parseRules(loaded.allowBySource.cli, "allow", "cli"))
 		session.addMany(parseRules(loaded.denyBySource.cli, "deny", "cli"))
 		workerRules = [...configRules, ...builtinRules]
-		workerMode = resolveInitialPermissionModeDetailed(ctx.sessionManager, permissionsEnvFlag, undefined, loaded).state
+		workerMode =
+			modeOverride ??
+			resolveInitialPermissionModeDetailed(ctx.sessionManager, permissionsEnvFlag, undefined, loaded).state
 		workerDangerBypass = isInSandboxCluster()
 	}
 
@@ -1078,6 +1408,11 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 		cliMode = flagModeFromOptions(getParsedCliArgs().options)
 
 		const initial = resolveInitialPermissionModeDetailed(ctx.sessionManager, permissionsEnvFlag, cliMode, loaded)
+		if (initialPermissionModeRegistration) {
+			clearInitialPermissionMode(initialPermissionModeRegistration.sessionId, initialPermissionModeRegistration)
+		}
+		const sessionId = ctx.sessionManager.getSessionId()
+		initialPermissionModeRegistration = recordInitialPermissionMode(sessionId, initial)
 		const current = initial.state
 		if (initial.requested !== current.mode) {
 			// The org policy silently downgraded the requested startup mode (CLI
@@ -1137,7 +1472,6 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 			else console.error(message)
 		}
 
-		const sessionId = ctx.sessionManager.getSessionId()
 		unregisterMainPolicy?.()
 		unregisterMainPolicy = registerPermissionPolicySource(sessionId, {
 			getMode: getRuntimePermissionMode,
@@ -1244,7 +1578,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 									// prompts must not wait behind it.
 									if (terminal && !(await terminal.waitUntilPromptable())) return settle({ kind: "aborted" })
 									const outcome = await runQueuedPrompt(
-										promptQueue,
+										sessionPromptQueue(ctx.sessionManager),
 										async (): Promise<EscalatedPromptResult> => {
 											if (controller.signal.aborted) return { kind: "aborted" }
 											// At the front of the queue. The input may have become
@@ -1320,6 +1654,10 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 		parentSurface = undefined
 		parentSurfaceSessionId = undefined
 		dialogActivity?.dispose()
+		if (initialPermissionModeRegistration) {
+			clearInitialPermissionMode(initialPermissionModeRegistration.sessionId, initialPermissionModeRegistration)
+			initialPermissionModeRegistration = undefined
+		}
 		currentCtx = undefined
 		appliedPermissionMode = undefined
 		applyingPermissionMode = false
@@ -1949,15 +2287,6 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 			}
 		})
 
-	/**
-	 * Every path a write/edit call names. The tools write to `path`;
-	 * `file_path` is an alias a call can carry next to it. A path check must
-	 * hold for all of them, so that a call carrying both is never judged on
-	 * the one that is not written.
-	 */
-	const writeEditTargetPaths = (input: Record<string, unknown>): string[] =>
-		[input.path, input.file_path].filter((value): value is string => typeof value === "string")
-
 	pi.on("tool_call", async (event, ctx) => {
 		try {
 			const result = await gateToolCall(event, ctx)
@@ -2086,6 +2415,16 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 				refreshWorkerPolicy(ctx)
 				const { mode } = getRuntimePermissionMode()
 
+				if (toolName === "bash") {
+					const command = typeof input.command === "string" ? input.command : ""
+					const decision = sharedBashPolicy(command, mode, allRules(), isDangerBypass())
+					if (decision.kind !== "continue") {
+						const sourceDetail = sharedBashPolicySourceDetail(decision)
+						emitToolDecision(pi, event, mode, decision.kind === "block" ? "reject" : "accept", sourceDetail)
+						return decision.kind === "block" ? { block: true, reason: decision.reason } : undefined
+					}
+				}
+
 				// YOLO mode: skip approval prompts and the classifier — but the user's
 				// blocklist still wins. Deny rules (and the allow rules that can override
 				// builtin denies) are evaluated first, then the hard-block net for bash
@@ -2094,7 +2433,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 				// that flag's documented use case, and those sessions enter yolo via
 				// the ACP client with no flag of their own) — keeps the full bypass.
 				if (mode === "yolo") {
-					if (!isDangerBypass()) {
+					if (!isDangerBypass() && toolName !== "bash") {
 						const match = evaluateRules(allRules(), toolName, input)
 						if (match.decision === "deny") {
 							emitToolDecision(pi, event, mode, "reject", ruleSourceDetail(match.rule))
@@ -2107,41 +2446,12 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 							emitToolDecision(pi, event, mode, "accept", ruleSourceDetail(match.rule))
 							return undefined
 						}
-						if (toolName === "bash") {
-							const command = typeof input.command === "string" ? input.command : ""
-							if (isHardBlockedBash(command)) {
-								emitToolDecision(pi, event, mode, "reject", "yolo_hard_block")
-								return {
-									block: true,
-									reason: `Blocked in yolo mode (hard-blocked command): ${command}`,
-								}
-							}
-						}
 					}
 					emitToolDecision(pi, event, mode, "accept", "yolo_bypass")
 					return undefined
 				}
 
 				if (mode === "plan") {
-					if (toolName === "bash") {
-						const command = typeof input.command === "string" ? input.command : ""
-						// Read-only doc-cli verbs count as read-only here too, but only
-						// through the strict single-segment gate (bundled-skill-cli.ts) —
-						// the generic matcher stays unaware of the route, so a compound
-						// like `… doc-cli pdf read x && echo done` keeps failing the
-						// plan read-only check and rejects, mirroring the classifier
-						// contract in default/auto.
-						if (!isReadOnlyBashCommand(command) && !isReadOnlyDocCliCommand(command)) {
-							emitToolDecision(pi, event, mode, "reject", "plan_gate")
-							return {
-								block: true,
-								reason:
-									"Blocked: the session is in plan mode (read-only). Do not retry writes — present the plan to the user; if they want it executed now, they can switch mode (/permissions mode default or auto).",
-							}
-						}
-						emitToolDecision(pi, event, mode, "accept", "plan_readonly")
-						return undefined
-					}
 					if (!isPlanModeTool(event.toolName)) {
 						emitToolDecision(pi, event, mode, "reject", "plan_gate")
 						return {
@@ -2174,37 +2484,16 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 					return undefined
 				}
 
-				// Compound bash commands: early gate for deny/allow only.
-				// If the check returns "prompt", fall through to
-				// evaluateRules → auto-mode/classifier → prompt site below.
-				if (toolName === "bash") {
-					const command = typeof input.command === "string" ? input.command : ""
-					if (isCompoundCommand(command)) {
-						const compoundCheck = checkCompoundCommand(command, allRules())
-						if (compoundCheck.decision === "deny") {
-							emitToolDecision(pi, event, mode, "reject", "compound_rule")
-							return {
-								block: true,
-								reason: compoundCheck.deniedReason ?? "Subcommand denied",
-							}
-						}
-						if (compoundCheck.decision === "allow") {
-							emitToolDecision(pi, event, mode, "accept", "compound_rule")
-							return undefined
-						}
-						// "prompt" → fall through to existing flow
-					}
-				}
-
-				const match = evaluateRules(allRules(), toolName, input)
-				if (match.decision === "deny") {
+				// Bash rule and compound decisions were settled by sharedBashPolicy above.
+				const match = toolName === "bash" ? undefined : evaluateRules(allRules(), toolName, input)
+				if (match?.decision === "deny") {
 					emitToolDecision(pi, event, mode, "reject", ruleSourceDetail(match.rule))
 					return {
 						block: true,
 						reason: `Denied by rule ${formatRule(match.rule)}`,
 					}
 				}
-				if (match.decision === "allow") {
+				if (match?.decision === "allow") {
 					emitToolDecision(pi, event, mode, "accept", ruleSourceDetail(match.rule))
 					return undefined
 				}
@@ -2221,16 +2510,24 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 				// auto-promote the session to plan mode so the rest of the conversation
 				// runs under the right tool set instead of silently approving here.
 				if (!isWorker && toolName === "questionnaire" && mode === "default") {
-					changeMode(
-						ctx,
-						"default",
-						{ mode: "plan", initiatedBy: "user", source: "runtime" },
-						"questionnaire_promotion",
-					)
+					// A questionnaire held for another session, or asked on its behalf, is no sign this session wants to
+					// plan, so the session keeps its mode.
+					if (!routeQuestionnaire(ctx, event.toolCallId)?.forAnotherSession)
+						changeMode(
+							ctx,
+							"default",
+							{ mode: "plan", initiatedBy: "user", source: "runtime" },
+							"questionnaire_promotion",
+						)
 					emitToolDecision(pi, event, mode, "accept", "questionnaire_promotion")
 					return undefined
 				}
-				if (autoMcpDecision?.action !== "classify" && isReadOnlyTool(toolName)) {
+				if (
+					autoMcpDecision?.action !== "classify" &&
+					(isReadOnlyTool(toolName) ||
+						isRegisteredReviewResultSubmission(pi, event.toolName) ||
+						(isWorker && isRegisteredReviewOrchestrationTool(pi, event.toolName)))
+				) {
 					emitToolDecision(pi, event, mode, "accept", "readonly")
 					return undefined
 				}
@@ -2247,7 +2544,9 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 				}
 
 				// Auto mode + non-promptable default mode (headless/subagents) both go
-				// through the classifier; prompts without a frontend fail closed.
+				// through the classifier; prompts without a frontend fail closed. With
+				// explicit host-supplied approvals, default mode also asks the classifier
+				// whether one of those approvals covers the call before prompting again.
 				const promptAvailable = canPrompt(ctx, isWorker)
 				// The hidden document-skill CLI route (`kimchi doc-cli pdf …`) is
 				// first-party: the binary resolves and loads the staged bundle, the
@@ -2260,23 +2559,25 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 					const command = typeof input.command === "string" ? input.command : ""
 					if (
 						isDocCliCommand(command) &&
-						(mode === "auto" || !promptAvailable || (mode === "default" && isReadOnlyDocCliCommand(command)))
+						(canClassifierSafeVerdictSkipPrompt(mode, promptAvailable) ||
+							(mode === "default" && isReadOnlyDocCliCommand(command)))
 					) {
 						emitToolDecision(pi, event, mode, "accept", "bundled_skill_cli")
 						return undefined
 					}
 				}
-				if (mode === "auto" || !promptAvailable) {
+				if (canClassifierSafeVerdictSkipPrompt(mode, promptAvailable) || (userApprovals?.length ?? 0) > 0) {
 					const { candidates, missingRefs } = resolveClassifierCandidates(ctx.modelRegistry)
-					const {
-						result: verdict,
-						tripped,
-						recovered,
-						fromBreaker,
-					} = await classifyToolCallViaBreaker(
+					const firstClassification = await classifyToolCallViaBreaker(
 						candidates,
 						ctx.modelRegistry,
-						{ toolName, input, cwd: ctx.cwd },
+						{
+							toolName,
+							input,
+							cwd: ctx.cwd,
+							...(userApprovals?.length ? { userApprovals } : {}),
+							...(classifierWorkspaceRoots?.length ? { workspaceRoots: classifierWorkspaceRoots } : {}),
+						},
 						{
 							context: ctx,
 							timeoutMs: loaded.config.classifierTimeoutMs,
@@ -2284,40 +2585,8 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 						},
 						ctx.signal,
 					)
-					// Health events describe real classifier calls; a stored breaker
-					// failure is a cache hit, not a new failure.
-					if (!fromBreaker) {
-						const health = classifierHealth(verdict, candidates, missingRefs, ctx.signal)
-						if (health) {
-							pi.events.emit(health.channel, health.payload)
-							if (health.channel === PERMISSION_EVENTS.CLASSIFIER_DEGRADED) {
-								// A fallback model answered: informational, and it recurs on
-								// every call while a model ref is missing. Only the session
-								// that owns a UI shows it, once — a worker forwarding it would
-								// toast the parent on every subagent run.
-								if (ctx.hasUI && !classifierWarnings.has(health.notifyKey)) {
-									classifierWarnings.add(health.notifyKey)
-									reportClassifierNotice(ctx, health.message, "warning")
-								}
-							} else if (promptAvailable) {
-								// The health line is for the prompt path only: without a
-								// prompt the call is blocked below, and that notice names the
-								// cause — sending both would warn twice for one call. A trip
-								// warns every time; failures the breaker ignores (bad output,
-								// no candidates, no API key) warn once per session.
-								if (tripped) {
-									reportClassifierNotice(ctx, health.message, "warning")
-								} else if (!classifierWarnings.has(health.notifyKey)) {
-									classifierWarnings.add(health.notifyKey)
-									reportClassifierNotice(ctx, health.message, "warning")
-								}
-							}
-						}
-					}
-					if (recovered) {
-						// A probe succeeded and closed the breaker — say so once.
-						reportClassifierNotice(ctx, CLASSIFIER_RECOVERED_NOTICE, "info")
-					}
+					let verdict = firstClassification.result
+					reportClassifierHealth(ctx, firstClassification, candidates, missingRefs, promptAvailable)
 
 					// The classifier can take many seconds, and a mode change in that
 					// time found no prompt of this call to withdraw. Acting on the
@@ -2326,6 +2595,72 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 					// the same. Decide again under the current mode instead.
 					refreshWorkerPolicy(ctx)
 					if (getRuntimePermissionMode().mode !== mode) continue
+
+					const firstClassificationFailed = !verdict.ok && verdict.failureCode !== "aborted"
+					let consentRequested =
+						!firstClassificationFailed && (userApprovals?.length ?? 0) > 0 && verdict.userApproved === true
+					const consentAccepted =
+						verdict.verdict === "safe" &&
+						consentRequested &&
+						(await hasDeterministicUserApprovalScope(toolName, input, ctx.cwd, workspaceRoots))
+					// Scope resolution performs filesystem awaits too. Re-read the live
+					// worker policy before either acceptance path uses the captured mode.
+					refreshWorkerPolicy(ctx)
+					if (getRuntimePermissionMode().mode !== mode) continue
+					const decision = sharedPostAwaitPolicy(toolName, input, mode, allRules(), isDangerBypass())
+					if (decision.kind !== "continue") {
+						const sourceDetail = sharedBashPolicySourceDetail(decision)
+						emitToolDecision(pi, event, mode, decision.kind === "block" ? "reject" : "accept", sourceDetail)
+						return decision.kind === "block" ? { block: true, reason: decision.reason } : undefined
+					}
+
+					// `userApproved` says consent applied, not that the safe verdict relied on it.
+					// If deterministic consent did not accept the call, ask whether the identical
+					// call is safe without approvals before abandoning the ordinary safe fast path.
+					if (
+						mode === "auto" &&
+						verdict.ok &&
+						verdict.verdict === "safe" &&
+						consentRequested &&
+						!consentAccepted &&
+						canClassifierSafeVerdictSkipPrompt(mode, promptAvailable)
+					) {
+						const consentFreeClassification = await classifyToolCallViaBreaker(
+							candidates,
+							ctx.modelRegistry,
+							{
+								toolName,
+								input,
+								cwd: ctx.cwd,
+								...(classifierWorkspaceRoots?.length ? { workspaceRoots: classifierWorkspaceRoots } : {}),
+							},
+							{
+								context: ctx,
+								timeoutMs: loaded.config.classifierTimeoutMs,
+								maxTotalMs: loaded.config.classifierMaxTotalMs,
+							},
+							ctx.signal,
+						)
+						verdict = consentFreeClassification.result
+						reportClassifierHealth(ctx, consentFreeClassification, candidates, missingRefs, promptAvailable)
+						if (ctx.signal?.aborted || verdict.failureCode === "aborted") {
+							emitOutcomeDecision(pi, event, mode, "aborted")
+							const settledOutcome = settleWorkerAbort("aborted")
+							if (promptAbortedByModeChange(settledOutcome)) continue
+							return settledOutcome
+						}
+
+						// The second classifier await has the same stale-policy hazards as the first.
+						refreshWorkerPolicy(ctx)
+						if (getRuntimePermissionMode().mode !== mode) continue
+						const decision = sharedPostAwaitPolicy(toolName, input, mode, allRules(), isDangerBypass())
+						if (decision.kind !== "continue") {
+							const sourceDetail = sharedBashPolicySourceDetail(decision)
+							emitToolDecision(pi, event, mode, decision.kind === "block" ? "reject" : "accept", sourceDetail)
+							return decision.kind === "block" ? { block: true, reason: decision.reason } : undefined
+						}
+						if (verdict.ok) consentRequested = false
+					}
 
 					// A failed classification (timeout, provider error, bad output) is not
 					// a verdict: it never confirms the call. With a prompt the user is
@@ -2368,15 +2703,18 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 							promptToolCalls: activePromptToolCalls,
 							allRules,
 							permissionMode: mode,
-							promptQueue,
+							promptQueue: sessionPromptQueue(ctx.sessionManager),
 							registerParentAbort,
 						})
 						const settledOutcome = settleWorkerAbort(result)
 						if (promptAbortedByModeChange(settledOutcome)) continue // mode changed, re-evaluate
 						return settledOutcome
 					}
-					if (verdict.verdict === "safe") {
-						emitToolDecision(pi, event, mode, "accept", "classifier")
+					if (
+						verdict.verdict === "safe" &&
+						(consentAccepted || (!consentRequested && canClassifierSafeVerdictSkipPrompt(mode, promptAvailable)))
+					) {
+						emitToolDecision(pi, event, mode, "accept", consentAccepted ? "user_approval" : "classifier")
 						return undefined
 					}
 					if (!promptAvailable) {
@@ -2415,7 +2753,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 						allRules,
 						permissionMode: mode,
 						worker: isWorker,
-						promptQueue,
+						promptQueue: sessionPromptQueue(ctx.sessionManager),
 						registerParentAbort,
 					})
 					const settledOutcome = settleWorkerAbort(result)
@@ -2439,7 +2777,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 								allRules,
 								permissionMode: mode,
 								worker: isWorker,
-								promptQueue,
+								promptQueue: sessionPromptQueue(ctx.sessionManager),
 								registerParentAbort,
 							})
 							const settledOutcome = settleWorkerAbort(result)
@@ -2457,7 +2795,7 @@ function registerPermissions(pi: ExtensionAPI, options: GateOptions): void {
 					allRules,
 					permissionMode: mode,
 					worker: isWorker,
-					promptQueue,
+					promptQueue: sessionPromptQueue(ctx.sessionManager),
 					registerParentAbort,
 				})
 				const settledOutcome = settleWorkerAbort(result)
@@ -2512,9 +2850,13 @@ type GateResult = Exclude<PromptOutcome, "aborted">
 interface ConfirmOptions {
 	ctx: ExtensionContext
 	session: SessionMemory
+	/** Presentation override for host approvals that include extra review evidence. */
+	input?: Record<string, unknown>
 	subtitle?: string
 	/** Risk score from the classifier LLM, for display in the prompt. */
 	riskScore?: RiskScore
+	/** Additional cancellation supplied by review execution. */
+	signal?: AbortSignal
 	activeAborts: Set<AbortController>
 	/** Associates open prompts with their tool call for mode-change dismissal
 	 *  attribution (mode-flap diagnostics). */
@@ -2536,6 +2878,8 @@ interface ConfirmOptions {
 	/** Prebuilt choices for the prompt (escalated prompts carry
 	 *  "for this subagent" remember labels). */
 	choices?: PermissionChoice[]
+	/** Part of a call another session was already asked about: this prompt asks here. */
+	askedElsewhere?: boolean
 }
 
 /**
@@ -2566,6 +2910,7 @@ function createConfirmAbort(
 } {
 	const controller = new AbortController()
 	const unlinkAbort = linkAbortSignal(opts.ctx.signal, controller)
+	const unlinkExecutionAbort = linkAbortSignal(opts.signal, controller)
 	opts.activeAborts.add(controller)
 	opts.promptToolCalls.set(controller, toolCallId ?? "")
 	const unregister = opts.prompter ? undefined : opts.registerParentAbort?.(controller, toolCallId ?? "")
@@ -2573,11 +2918,79 @@ function createConfirmAbort(
 		controller,
 		cleanup: () => {
 			unregister?.()
+			unlinkExecutionAbort()
 			unlinkAbort()
 			opts.activeAborts.delete(controller)
 			opts.promptToolCalls.delete(controller)
 		},
 	}
+}
+
+/**
+ * Every path a write/edit call names. The tools write to `path`;
+ * `file_path` is an alias a call can carry next to it. A path check must
+ * hold for all of them, so that a call carrying both is never judged on
+ * the one that is not written.
+ */
+const writeEditTargetPaths = (input: Record<string, unknown>): string[] =>
+	[input.path, input.file_path].filter((value): value is string => typeof value === "string")
+
+/**
+ * Whether another session's agent may decide this call, or only that session's user. The signals are the ones the
+ * gate already has: the classifier's risk score, and whether a write or edit stays in this session's folder. Each
+ * path is resolved as the write and edit tools resolve it (resolveToolPath mirrors pi's resolveToCwd: `~`, `@`,
+ * file URLs, relative paths) and compared as the lsp tools compare their workspace (isPathWithin). A shell command
+ * or any other tool can push, publish, delete or spend, so only a low classifier score lets its agent decide it.
+ */
+function needsPerson(toolName: string, input: Record<string, unknown>, cwd: string, riskScore?: RiskScore): boolean {
+	if (riskScore === "medium" || riskScore === "high") return true
+	const lower = toolName.toLowerCase()
+	if (lower === "write" || lower === "edit")
+		return writeEditTargetPaths(input).some((target) => !isPathWithin(resolveToolPath(target, cwd), cwd))
+	return riskScore !== "low"
+}
+
+/**
+ * Lets another session decide a prompt this session would show (session messages asks the session whose request
+ * this one works on). "ask-here" means no decision came, so the prompt shows here and nothing is allowed by
+ * silence; an aborted turn cancels the call without a bell or a prompt.
+ */
+async function decideElsewhere(
+	event: ToolCallEvent,
+	opts: ConfirmOptions,
+	input: Record<string, unknown>,
+	signal: AbortSignal,
+): Promise<{ block: true; reason: string } | "aborted" | undefined | "ask-here"> {
+	if (opts.askedElsewhere) return "ask-here"
+	const call = {
+		toolName: event.toolName,
+		input,
+		subtitle: opts.subtitle,
+		riskScore: opts.riskScore,
+		needsPerson: needsPerson(event.toolName, input, opts.ctx.cwd, opts.riskScore),
+	}
+	const routing = routeApproval(opts.ctx, call, signal)
+	const decision =
+		routing && (await withPermissionBlocked(opts.pi.events, `Permission: ${event.toolName}`, () => routing))
+	if (!decision) return "ask-here"
+	const outcome: ApprovalOutcome = { kind: decision.kind === "allow" ? "allow-once" : decision.kind }
+	opts.pi.events.emit(PERMISSION_EVENTS.AFTER_DECISION, {
+		toolCallId: event.toolCallId,
+		toolName: event.toolName,
+		decision: approvalOutcomeToDecision(outcome),
+	})
+	if (decision.kind === "aborted") {
+		emitOutcomeDecision(opts.pi, event, opts.permissionMode, "aborted")
+		return "aborted"
+	}
+	emitToolDecision(
+		opts.pi,
+		event,
+		opts.permissionMode,
+		decision.kind === "allow" ? "accept" : "reject",
+		"another_session",
+	)
+	return decision.kind === "allow" ? undefined : { block: true, reason: decision.reason }
 }
 
 async function handleConfirm(
@@ -2597,6 +3010,8 @@ async function handleConfirm(
 		// on the worker's bus would reach nobody and double the bell when the
 		// worker does have a prompt surface of its own.
 		if (!opts.prompter) {
+			const routed = await decideElsewhere(event, opts, opts.input ?? event.input, abort.signal)
+			if (routed !== "ask-here") return routed
 			opts.pi.events.emit("notification", {
 				notification_type: "permission_prompt",
 				tool_name: event.toolName,
@@ -2613,7 +3028,7 @@ async function handleConfirm(
 				classifierReason: opts.subtitle,
 			})
 
-			const input = event.input
+			const input = opts.input ?? event.input
 			const outcome = await runQueuedPrompt(
 				opts.promptQueue ?? sharedPromptQueue,
 				() =>
@@ -2647,17 +3062,28 @@ async function handleConfirm(
 	}
 }
 
+/**
+ * Split parts lose env and expansions from other parts, so the read-only
+ * shortcut is trusted only when the whole command hides nothing.
+ */
+function isReadOnlyCompoundPart(hidden: boolean, subcommand: string): boolean {
+	return !hidden && isReadOnlyBashCommand(subcommand)
+}
+
 export async function handleCompoundConfirm(
 	event: ToolCallEvent,
 	opts: ConfirmOptions & { subcommands: string[] },
 ): Promise<{ block: true; reason: string } | "aborted" | undefined> {
 	const { controller: abort, cleanup } = createConfirmAbort(opts, event.toolCallId)
+	const originalCommand = "command" in event.input ? String(event.input.command) : ""
 	try {
 		const prompter = resolvePrompter(opts.ctx, opts.worker)
 		if (!prompter) {
 			emitToolDecision(opts.pi, event, opts.permissionMode, "reject", "no_ui")
 			return { block: true, reason: "No UI to confirm permission" }
 		}
+		const routed = await decideElsewhere(event, opts, event.input, abort.signal)
+		if (routed !== "ask-here") return routed
 
 		opts.pi.events.emit("notification", {
 			notification_type: "permission_prompt",
@@ -2711,7 +3137,7 @@ export async function handleCompoundConfirm(
 				() =>
 					promptForCompoundApproval({
 						toolName: event.toolName,
-						command: "command" in event.input ? String(event.input.command) : "",
+						command: originalCommand,
 						ctx: opts.ctx,
 						signal: abort.signal,
 					}),
@@ -2741,6 +3167,9 @@ export async function handleCompoundConfirm(
 
 			if (outcome.kind === "pick-per-subcommand") {
 				// For each subcommand, evaluate rules and prompt if needed.
+				// Rebuilt parts lost env assignments and expansions, so a part can look
+				// read-only alone while the original command hides effects.
+				const hidden = hasHiddenShellEffects(originalCommand)
 				for (const subcommand of opts.subcommands) {
 					// Re-evaluate rules first (user may have added rules during the prompt).
 					// Rules win over the read-only skip, same precedence as the main gate:
@@ -2768,12 +3197,13 @@ export async function handleCompoundConfirm(
 					}
 					// Read-only segments, including cd/pushd/popd, need no approval
 					// or remembered rule, just as in standalone calls.
-					if (isReadOnlyBashCommand(subcommand)) {
+					if (isReadOnlyCompoundPart(hidden, subcommand)) {
 						emitToolDecision(opts.pi, subEvent, opts.permissionMode, "accept", "readonly")
 						continue
 					}
 
-					const result = await handleConfirm(subEvent, opts)
+					// The whole command already had its chance elsewhere: its parts ask here.
+					const result = await handleConfirm(subEvent, { ...opts, askedElsewhere: true })
 					if (result === "aborted") return "aborted"
 					if (result !== undefined) {
 						// Blocked
@@ -2909,6 +3339,95 @@ function formatRule(rule: Rule): string {
 	return `${stringifyRule(rule)} [${rule.source}]`
 }
 
+type SharedBashPolicyDecision =
+	| { kind: "continue" }
+	| { kind: "allow"; source: "plan" | "compound" | "rule"; rule?: Rule }
+	| { kind: "block"; source: "plan" | "compound" | "hard-block" | "rule"; reason: string; rule?: Rule }
+
+function sharedBashPolicySourceDetail(
+	decision: Exclude<SharedBashPolicyDecision, { kind: "continue" }>,
+): PermissionDecisionSourceDetail {
+	if (decision.source === "plan") return decision.kind === "block" ? "plan_gate" : "plan_readonly"
+	if (decision.source === "compound") return "compound_rule"
+	if (decision.source === "hard-block") return "yolo_hard_block"
+	return ruleSourceDetail(decision.rule)
+}
+
+/** Reapply both allow and deny rules after every classifier or filesystem await. */
+function sharedPostAwaitPolicy(
+	toolName: string,
+	input: Record<string, unknown>,
+	mode: PermissionMode,
+	rules: Rule[],
+	dangerBypass: boolean,
+): SharedBashPolicyDecision {
+	if (toolName === "bash") {
+		const command = typeof input.command === "string" ? input.command : ""
+		return sharedBashPolicy(command, mode, rules, dangerBypass)
+	}
+	const match = evaluateRules(rules, toolName, input)
+	if (match.decision === "no-match") return { kind: "continue" }
+	return {
+		kind: match.decision === "deny" ? "block" : "allow",
+		source: "rule",
+		reason: `Denied by rule ${formatRule(match.rule)}`,
+		rule: match.rule,
+	}
+}
+
+/** Deterministic bash policy shared by ordinary main-session and worker gates. */
+function sharedBashPolicy(
+	command: string,
+	mode: PermissionMode,
+	rules: Rule[],
+	dangerBypass: boolean,
+): SharedBashPolicyDecision {
+	if (mode === "plan") {
+		if (!isReadOnlyBashCommand(command) && !isReadOnlyDocCliCommand(command)) {
+			return {
+				kind: "block",
+				source: "plan",
+				reason:
+					"Blocked: the session is in plan mode (read-only). Do not retry writes — present the plan to the user; if they want it executed now, they can switch mode (/permissions mode default or auto).",
+			}
+		}
+		return { kind: "allow", source: "plan" }
+	}
+
+	if (mode === "yolo") {
+		if (dangerBypass) return { kind: "continue" }
+		const match = evaluateRules(rules, "bash", { command })
+		if (match.decision === "deny") {
+			return { kind: "block", source: "rule", rule: match.rule, reason: `Denied by rule ${formatRule(match.rule)}` }
+		}
+		if (match.decision === "allow") return { kind: "allow", source: "rule", rule: match.rule }
+		if (isHardBlockedBash(command)) {
+			return {
+				kind: "block",
+				source: "hard-block",
+				reason: `Blocked in yolo mode (hard-blocked command): ${command}`,
+			}
+		}
+		return { kind: "continue" }
+	}
+
+	if (isCompoundCommand(command)) {
+		const compound = checkCompoundCommand(command, rules)
+		if (compound.decision === "deny") {
+			return { kind: "block", source: "compound", reason: compound.deniedReason ?? "Subcommand denied" }
+		}
+		if (compound.decision === "allow") return { kind: "allow", source: "compound" }
+	}
+
+	const match = evaluateRules(rules, "bash", { command })
+	if (match.decision === "deny") {
+		return { kind: "block", source: "rule", rule: match.rule, reason: `Denied by rule ${formatRule(match.rule)}` }
+	}
+	if (match.decision === "allow") return { kind: "allow", source: "rule", rule: match.rule }
+
+	return { kind: "continue" }
+}
+
 interface CompoundCheckResult {
 	decision: "allow" | "deny" | "prompt"
 	deniedReason?: string
@@ -2949,6 +3468,9 @@ export function checkCompoundCommand(command: string, rules: Rule[]): CompoundCh
 	}
 
 	// Check each subcommand — track if all are allowed or any denied
+	// Split parts lose env and expansions from other parts, so trust the
+	// per-part read-only shortcut only when the whole command hides nothing.
+	const hidden = hasHiddenShellEffects(command)
 	let allAllowed = true
 	for (const subcommand of subcommands) {
 		// Check for hard-blocked programs in subcommand
@@ -2972,7 +3494,7 @@ export function checkCompoundCommand(command: string, rules: Rule[]): CompoundCh
 		// Rules were evaluated first, so an explicit deny on a read-only program
 		// still wins. This includes cd/pushd/popd; command rules do not scope
 		// approval to the directory where a command runs.
-		if (isReadOnlyBashCommand(subcommand)) continue
+		if (isReadOnlyCompoundPart(hidden, subcommand)) continue
 		allAllowed = false
 	}
 

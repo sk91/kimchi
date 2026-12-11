@@ -27,6 +27,7 @@
 
 import { resolve } from "node:path"
 import { readStoredCredential } from "@earendil-works/pi-coding-agent"
+import { defaultAgentDir, explicitAgentDir } from "../agent-dir.js"
 import { KIMCHI_PROVIDER_ID } from "../kimchi-provider.js"
 
 /** Header the gateway routes SSO requests by (mirrors models.ts). */
@@ -43,12 +44,30 @@ export interface GatewayCredentials {
 	source: "api-key" | "oauth" | "none"
 }
 
+/** The bearer plus the SSO org it acts in. The org header is what picks the
+ * organization for an SSO bearer; the token alone resolves the user's default
+ * org. Callers pass this shape so the org cannot be dropped on the way. */
+export type BearerCredentials = Pick<GatewayCredentials, "token" | "organizationId">
+
 const NONE: GatewayCredentials = { token: "", source: "none" }
 
 /** The auth.json next to models.json — the store cli.ts and pi-auth.ts write. */
 function defaultAuthPath(): string | undefined {
 	const agentDir = process.env.KIMCHI_CODING_AGENT_DIR
-	return agentDir ? resolve(agentDir, "auth.json") : undefined
+	return agentDir ? loginAuthPath(agentDir) : undefined
+}
+
+/**
+ * The auth.json that holds the Kimchi login for `agentDir`. Login stays
+ * global: an agent dir whose auth.json holds no Kimchi credential (Pi creates
+ * it as `{}`) reads the one in the default home harness dir.
+ */
+export function loginAuthPath(agentDir: string): string {
+	const local = resolve(agentDir, "auth.json")
+	const explicit = explicitAgentDir()
+	if (!explicit || resolve(explicit) !== resolve(agentDir) || readStoredCredential(KIMCHI_PROVIDER_ID, local))
+		return local
+	return resolve(defaultAgentDir(), "auth.json")
 }
 
 /**
@@ -104,9 +123,7 @@ export function resolveGatewayCredentials(
  * headers for a gateway object (e.g. memory's endpoint configs) don't
  * need to fake a source.
  */
-export function gatewayAuthHeaders(
-	credentials: Pick<GatewayCredentials, "token" | "organizationId">,
-): Record<string, string> {
+export function gatewayAuthHeaders(credentials: BearerCredentials): Record<string, string> {
 	const headers: Record<string, string> = {}
 	if (credentials.token) headers.Authorization = `Bearer ${credentials.token}`
 	if (credentials.organizationId) headers[GATEWAY_ORGANIZATION_HEADER] = credentials.organizationId

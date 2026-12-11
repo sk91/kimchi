@@ -1,7 +1,61 @@
 import { describe, expect, it } from "vitest"
-import { evaluateRules, matchBashRule, matchPathRule, matchRule, parseRule, stringifyRule } from "./rules.js"
+import type { LoadedConfig } from "./config.js"
+import { DEFAULT_CONFIG } from "./constants.js"
+import {
+	compileConfigRules,
+	evaluateRules,
+	matchBashRule,
+	matchPathRule,
+	matchRule,
+	parseRule,
+	stringifyRule,
+} from "./rules.js"
 import { suggestScope } from "./session-memory.js"
 import type { Rule } from "./types.js"
+
+function configWithSources(): LoadedConfig {
+	return {
+		config: DEFAULT_CONFIG,
+		allowBySource: { user: [], project: [], local: [], cli: [] },
+		denyBySource: { user: [], project: [], local: [], cli: [] },
+		paths: {},
+	}
+}
+
+describe("compileConfigRules", () => {
+	it("applies the CLI-selected file's allow/deny lists as cli rules instead of ambient sources", () => {
+		const loaded = configWithSources()
+		loaded.config = { ...DEFAULT_CONFIG, defaultMode: "yolo", allow: ["read"], deny: ["write"] }
+		loaded.paths.cliOverride = "/tmp/permissions.json"
+		loaded.allowBySource = { user: ["bash"], project: ["grep"], local: ["find"], cli: ["ls"] }
+		loaded.denyBySource = { user: ["bash(sudo *)"], project: ["edit"], local: [], cli: [] }
+		const rules = compileConfigRules(loaded)
+		expect(rules).toEqual([
+			{ toolName: "read", content: undefined, behavior: "allow", source: "cli" },
+			{ toolName: "write", content: undefined, behavior: "deny", source: "cli" },
+		])
+		const verdict = evaluateRules(rules, "write", { path: "/tmp/target.txt" })
+		expect(verdict.decision).toBe("deny")
+		if (verdict.decision !== "deny") throw new Error("Expected CLI file rule to deny write")
+		expect(verdict.rule.source).toBe("cli")
+		expect(evaluateRules(rules, "read", { path: "/tmp/input.txt" }).decision).toBe("allow")
+	})
+
+	it("preserves ordinary source arrays when no cli config file replaces them", () => {
+		const loaded = configWithSources()
+		loaded.config = { ...DEFAULT_CONFIG, allow: ["grep"], deny: ["bash"] }
+		loaded.allowBySource.user = ["read"]
+		loaded.allowBySource.cli = ["write"]
+		loaded.denyBySource = { user: ["write"], project: ["bash(sudo *)"], local: ["bash(git push)"], cli: [] }
+		loaded.paths = { user: "/user/permissions.json", project: "/project/.kimchi/permissions.json" }
+		expect(compileConfigRules(loaded)).toEqual([
+			parseRule("read", "allow", "user"),
+			parseRule("bash(git push)", "deny", "local"),
+			parseRule("bash(sudo *)", "deny", "project"),
+			parseRule("write", "deny", "user"),
+		])
+	})
+})
 
 describe("parseRule", () => {
 	it("parses a bare tool name", () => {
@@ -34,6 +88,15 @@ describe("parseRule", () => {
 		const r = parseRule("Bash(git status)", "allow", "user")
 		expect(r).not.toBeNull()
 		expect(stringifyRule(r as Rule)).toBe("bash(git status)")
+	})
+})
+
+describe("matchBashRule with a bare dash before a heredoc (LLM-4829 review)", () => {
+	it.each([
+		["git commit:*", "git commit -F - <<EOF\nmsg\nEOF"],
+		["python3:*", "python3 - <<'EOF'\nprint(1)\nEOF"],
+	])("allow %s still matches %j", (rule, command) => {
+		expect(matchBashRule(rule, command)).toBe(true)
 	})
 })
 
@@ -187,6 +250,17 @@ describe("matchBashRule deny matches any pipe segment", () => {
 		expect(matchBashRule("rm -rf /", "rm -rf /", "deny")).toBe(true)
 	})
 
+	it("blocks a denied program inside command substitution", () => {
+		expect(matchBashRule("rm:*", 'echo "$(rm x)"', "deny")).toBe(true)
+	})
+
+	it("blocks a denied program in a command the parser refuses", () => {
+		expect(matchBashRule("rm:*", "echo $((1)) | rm x", "deny")).toBe(true)
+		expect(matchBashRule("git push:*", "echo $((1)) | git push --force", "deny")).toBe(true)
+		expect(matchBashRule("rm:*", "echo ${X:-`rm x`}", "deny")).toBe(true)
+		expect(matchBashRule("curl:*", "echo $((1)) | cat", "deny")).toBe(false)
+	})
+
 	it("does NOT block an unrelated piped command", () => {
 		expect(matchBashRule("curl:*", "echo hello | cat", "deny")).toBe(false)
 		expect(matchBashRule("curl:*", "git status | grep modified", "deny")).toBe(false)
@@ -256,6 +330,15 @@ describe("matchBashRule allows a trailing read-only output-filter pipeline", () 
 
 	it("a non-filter stage after a filter stage blocks normalization", () => {
 		expect(matchBashRule("npm install:*", "npm install 2>&1 | tail -40 | sh")).toBe(false)
+	})
+
+	it("does not let an exact head rule ignore the legacy fd-prefix token", () => {
+		expect(matchBashRule("npm install", "npm install 2>&1 | tail -40")).toBe(false)
+		expect(matchBashRule("npm install 2", "npm install 2>&1 | tail -40")).toBe(true)
+	})
+
+	it("matches deny rules through here-string source order", () => {
+		expect(matchBashRule("cat input string", "cat <<< input string", "deny")).toBe(true)
 	})
 
 	it("deny remains pipeline-wide: normalization never hides a denied stage", () => {

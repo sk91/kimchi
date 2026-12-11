@@ -20,11 +20,14 @@ import { Text, truncateToWidth } from "@earendil-works/pi-tui"
 import { type Static, Type } from "typebox"
 
 import { withBlocked } from "../herdr-events.js"
+import { sessionPromptQueue } from "../permissions/prompt-queue.js"
+import { takeQuestionnaireRoute } from "../permissions/requester-registry.js"
 import { shouldSuppressInteractiveTools } from "../print-mode.js"
 import { createToolVisibility } from "../prompt-construction/tool-visibility.js"
 import { withRawInputCapture } from "../shared-input.js"
 import { withTodoCrowding } from "../todos/widget.js"
 import { withWorkingHidden } from "../ui.js"
+import { heldLine } from "./constants.js"
 import { promptQuestionnaireFallback, type QuestionnaireResult } from "./questionnaire-fallback.js"
 import { createQuestionForm } from "./questionnaire-form.js"
 import { type Answer, type Question, type QuestionType, YES_NO_OPTIONS } from "./questionnaire-reducer.js"
@@ -216,7 +219,7 @@ export default function questionnaireExtension(pi: ExtensionAPI): void {
 			"Ask the user one or more structured questions. Use for clarifying requirements, getting preferences, or confirming decisions before acting. Supports single-select, multi-select, free-text input, and yes/no confirmation. For a single question, shows a simple option list. For multiple questions, shows a tab-based interface. Never call this tool twice in the same turn — batch all questions you need now into one call, and only ask follow-ups after reading the user's response. Prefer this over outputting questions as plain text.",
 		parameters: QuestionnaireParams,
 
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(toolCallId, params, signal, _onUpdate, ctx) {
 			if (params.questions.length === 0) {
 				return errorResult("Error: No questions provided.")
 			}
@@ -242,22 +245,32 @@ export default function questionnaireExtension(pi: ExtensionAPI): void {
 				)
 			}
 
+			// Another session may answer these (session messages), as decided when the call was made: a normal result
+			// tells the agent where to send them.
+			const held = takeQuestionnaireRoute(ctx, toolCallId)?.held
+			if (held) return { content: [{ type: "text", text: held.reason }], details: { heldFor: held.to } }
+
 			pi.events.emit("notification", { notification_type: "agent_needs_input" })
 
-			// Static label (see herdr-events.ts Privacy): params.header is
-			// agent-generated and may embed question text.
-			const result = await withBlocked(pi.events, "Questionnaire", () =>
-				ctx.mode !== "tui"
-					? promptQuestionnaireFallback(ctx.ui, questions)
-					: withTodoCrowding("questionnaire", () =>
-							withWorkingHidden(ctx, () =>
-								withRawInputCapture(() =>
-									ctx.ui.custom<QuestionnaireResult>((tui, theme, _kb, done) =>
-										createQuestionForm(tui, theme, questions, { title: params.header }, done),
-									),
-								),
-							),
+			const showForm = () =>
+				withTodoCrowding("questionnaire", () =>
+					withWorkingHidden(ctx, () =>
+						withRawInputCapture(() =>
+							ctx.ui.custom<QuestionnaireResult>((tui, theme, _kb, done) => {
+								const form = createQuestionForm(tui, theme, questions, { title: params.header }, done)
+								const cancel = () => done({ questions, answers: [], cancelled: true })
+								if (signal?.aborted) cancel()
+								else signal?.addEventListener("abort", cancel, { once: true })
+								return { ...form, dispose: () => signal?.removeEventListener("abort", cancel) }
+							}),
 						),
+					),
+				)
+			// The form and the permission selectors occupy the same editor slot.
+			const result = await withBlocked(pi.events, "Questionnaire", () =>
+				ctx.mode === "tui"
+					? sessionPromptQueue(ctx.sessionManager).enqueue(showForm, signal)
+					: promptQuestionnaireFallback(ctx.ui, questions),
 			)
 
 			if (result.cancelled) {
@@ -287,7 +300,8 @@ export default function questionnaireExtension(pi: ExtensionAPI): void {
 		},
 
 		renderResult(result, _options, theme, _context) {
-			const details = result.details as QuestionnaireResult | undefined
+			const details = result.details as QuestionnaireResult | { heldFor: string } | undefined
+			if (details && "heldFor" in details) return new Text(theme.fg("muted", heldLine(details.heldFor)), 0, 0)
 			if (!details) {
 				const first = result.content[0]
 				return new Text(first?.type === "text" ? first.text : "", 0, 0)

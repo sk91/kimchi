@@ -1,5 +1,9 @@
 import { basename, isAbsolute, join } from "node:path"
-import { authenticateWorkspace, createOrUpdateWorkspace } from "../../../sandbox/cloud/auth.js"
+import {
+	authenticateWorkspace,
+	authenticateWorkspaceProbe,
+	createOrUpdateWorkspace,
+} from "../../../sandbox/cloud/auth.js"
 import { verifyApiKey } from "../../../sandbox/cloud/keys.js"
 import { getQuotaUsage } from "../../../sandbox/cloud/quota.js"
 import type { Workspace } from "../../../sandbox/cloud/types.js"
@@ -20,7 +24,7 @@ import { runSyncArgs } from "./sync.js"
 import { runTerminal } from "./terminal.js"
 
 export async function runRemoteSessions(_args: string, ctx: TeleportContext): Promise<void> {
-	if (!ctx.apiKey) {
+	if (!ctx.credentials.token) {
 		refuse(ctx, "No credentials configured. Run `kimchi` and sign in (API key or SSO).")
 	}
 
@@ -32,7 +36,7 @@ export async function runRemoteSessions(_args: string, ctx: TeleportContext): Pr
 	let orgId: string
 	let userId: string | undefined
 	try {
-		const verified = await verifyApiKey(ctx.apiKey, { endpoint: ctx.endpoint })
+		const verified = await verifyApiKey(ctx.credentials, { endpoint: ctx.endpoint })
 		orgId = verified.organizationId
 		userId = verified.userId
 	} catch (err) {
@@ -47,12 +51,12 @@ export async function runRemoteSessions(_args: string, ctx: TeleportContext): Pr
 		// "no summary" (pre-caught so the picker never sees a rejection), and a
 		// slow quota endpoint never delays the picker. Reuse the orgId verified
 		// above to skip a duplicate verifyKey round-trip.
-		const quotaPromise = getQuotaUsage(ctx.apiKey, { endpoint: ctx.endpoint, signal: ctx.signal, orgId }).catch(
+		const quotaPromise = getQuotaUsage(ctx.credentials, { endpoint: ctx.endpoint, signal: ctx.signal, orgId }).catch(
 			() => undefined,
 		)
 		let workspaces: Workspace[]
 		try {
-			workspaces = await listWorkspaces(ctx.apiKey, { endpoint: ctx.endpoint, signal: ctx.signal, orgId, userId })
+			workspaces = await listWorkspaces(ctx.credentials, { endpoint: ctx.endpoint, signal: ctx.signal, orgId, userId })
 		} catch (err) {
 			status(ctx, undefined)
 			refuse(ctx, `Could not list workspaces: ${err instanceof Error ? err.message : String(err)}`)
@@ -61,7 +65,7 @@ export async function runRemoteSessions(_args: string, ctx: TeleportContext): Pr
 		await ensureIncludeDirective(ctx)
 		await syncSshConfig(workspaces, ctx)
 
-		const nodes = await buildTree(workspaces, ctx, fallbackName)
+		const nodes = await buildTree(workspaces, ctx)
 		status(ctx, undefined)
 
 		const result = await pickRemoteSessions(ctx, nodes, quotaPromise)
@@ -109,7 +113,7 @@ export async function runRemoteSessions(_args: string, ctx: TeleportContext): Pr
 			const next = (await ctx.ui.input("Rename workspace", row.name))?.trim()
 			if (!next || next === row.name) continue
 			try {
-				await createOrUpdateWorkspace(orgId, row.id, ctx.apiKey, next, { endpoint: ctx.endpoint })
+				await createOrUpdateWorkspace(orgId, row.id, ctx.credentials, next, { endpoint: ctx.endpoint })
 				info(ctx, `Renamed to ${next}`)
 			} catch (err) {
 				warn(ctx, `Could not rename workspace: ${err instanceof Error ? err.message : String(err)}`)
@@ -129,7 +133,7 @@ export async function runRemoteSessions(_args: string, ctx: TeleportContext): Pr
 			const ok = await ctx.ui.confirm("Delete workspace", `Delete workspace ${label}${countSuffix}?`)
 			if (!ok) continue
 			try {
-				await deleteWorkspace(orgId, row.id, ctx.apiKey, { endpoint: ctx.endpoint })
+				await deleteWorkspace(orgId, row.id, ctx.credentials, { endpoint: ctx.endpoint })
 				info(ctx, `Deleted ${label}`)
 			} catch (err) {
 				warn(ctx, `Could not delete workspace: ${err instanceof Error ? err.message : String(err)}`)
@@ -147,7 +151,7 @@ export async function runRemoteSessions(_args: string, ctx: TeleportContext): Pr
 		try {
 			const creds = await authenticateWorkspace(
 				session.workspaceId,
-				ctx.apiKey,
+				ctx.credentials,
 				session.workspaceName || fallbackName,
 				{ endpoint: ctx.endpoint },
 			)
@@ -161,17 +165,16 @@ export async function runRemoteSessions(_args: string, ctx: TeleportContext): Pr
 }
 
 /**
- * Fetch every workspace's sessions in a single pass and assemble the tree:
- * one workspace node per workspace, with its visible sessions as children.
+ * Fetch every active workspace's sessions in a single pass and assemble the tree.
+ * Listing must never resume a workspace: hibernated and archived workers are
+ * skipped, and other workers use read-only authentication without an upsert or resume.
  */
-export async function buildTree(
-	workspaces: Workspace[],
-	ctx: TeleportContext,
-	fallbackName: string,
-): Promise<RemoteWorkspaceNode[]> {
+export async function buildTree(workspaces: Workspace[], ctx: TeleportContext): Promise<RemoteWorkspaceNode[]> {
 	const results = await Promise.allSettled(
-		workspaces.map(async (ws): Promise<SessionRow[]> => {
-			const creds = await authenticateWorkspace(ws.id, ctx.apiKey, ws.name || fallbackName, {
+		workspaces.map(async (ws): Promise<SessionRow[] | undefined> => {
+			if (ws.status === "hibernated" || ws.status === "archived") return undefined
+
+			const creds = await authenticateWorkspaceProbe(ws.id, ctx.credentials, {
 				endpoint: ctx.endpoint,
 			})
 			const client = new WorkerClient(creds)
@@ -184,8 +187,8 @@ export async function buildTree(
 
 	const nodes = workspaces.map((ws, idx): RemoteWorkspaceNode => {
 		const res = results[idx]
-		const reachable = res?.status === "fulfilled"
-		const sessions = reachable ? res.value : []
+		const sessionsListed = res?.status === "fulfilled" && res.value !== undefined
+		const sessions = res?.status === "fulfilled" ? (res.value ?? []) : []
 		sessions.sort((a, b) => {
 			const at = a.lastActivityAt?.getTime() ?? Number.NEGATIVE_INFINITY
 			const bt = b.lastActivityAt?.getTime() ?? Number.NEGATIVE_INFINITY
@@ -200,13 +203,13 @@ export async function buildTree(
 				createdAt: ws.createdAt,
 				lastActivityAt: ws.lastActivityAt,
 				host: ws.host,
-				sessionCount: reachable ? sessions.length : "?",
+				sessionCount: sessionsListed ? sessions.length : "?",
 				cpuMillicores: ws.cpuMillicores,
 				ramBytes: ws.ramBytes,
 				pvcSizeBytes: ws.pvcSizeBytes,
 			},
 			sessions,
-			unreachable: !reachable,
+			unreachable: res?.status === "rejected",
 		}
 	})
 
