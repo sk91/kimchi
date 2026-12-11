@@ -1,4 +1,5 @@
 import micromatch from "micromatch"
+import type { LoadedConfig } from "./config.js"
 import {
 	bashSegmentForms,
 	extractBashProgram,
@@ -28,6 +29,21 @@ export function parseRules(strings: string[], behavior: RuleBehavior, source: Ru
 
 export function stringifyRule(rule: Rule): string {
 	return rule.content === undefined ? rule.toolName : `${rule.toolName}(${rule.content})`
+}
+
+/** Compile the effective file-selected rules, or preserve the ordinary merged sources. */
+export function compileConfigRules(loaded: LoadedConfig): Rule[] {
+	if (loaded.paths.cliOverride !== undefined) {
+		return [...parseRules(loaded.config.allow, "allow", "cli"), ...parseRules(loaded.config.deny, "deny", "cli")]
+	}
+	return [
+		...parseRules(loaded.allowBySource.local, "allow", "local"),
+		...parseRules(loaded.allowBySource.project, "allow", "project"),
+		...parseRules(loaded.allowBySource.user, "allow", "user"),
+		...parseRules(loaded.denyBySource.local, "deny", "local"),
+		...parseRules(loaded.denyBySource.project, "deny", "project"),
+		...parseRules(loaded.denyBySource.user, "deny", "user"),
+	]
 }
 
 const BASH_TOOL = "bash"

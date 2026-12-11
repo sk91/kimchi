@@ -1,7 +1,61 @@
 import { describe, expect, it } from "vitest"
-import { evaluateRules, matchBashRule, matchPathRule, matchRule, parseRule, stringifyRule } from "./rules.js"
+import type { LoadedConfig } from "./config.js"
+import { DEFAULT_CONFIG } from "./constants.js"
+import {
+	compileConfigRules,
+	evaluateRules,
+	matchBashRule,
+	matchPathRule,
+	matchRule,
+	parseRule,
+	stringifyRule,
+} from "./rules.js"
 import { suggestScope } from "./session-memory.js"
 import type { Rule } from "./types.js"
+
+function configWithSources(): LoadedConfig {
+	return {
+		config: DEFAULT_CONFIG,
+		allowBySource: { user: [], project: [], local: [], cli: [] },
+		denyBySource: { user: [], project: [], local: [], cli: [] },
+		paths: {},
+	}
+}
+
+describe("compileConfigRules", () => {
+	it("applies the CLI-selected file's allow/deny lists as cli rules instead of ambient sources", () => {
+		const loaded = configWithSources()
+		loaded.config = { ...DEFAULT_CONFIG, defaultMode: "yolo", allow: ["read"], deny: ["write"] }
+		loaded.paths.cliOverride = "/tmp/permissions.json"
+		loaded.allowBySource = { user: ["bash"], project: ["grep"], local: ["find"], cli: ["ls"] }
+		loaded.denyBySource = { user: ["bash(sudo *)"], project: ["edit"], local: [], cli: [] }
+		const rules = compileConfigRules(loaded)
+		expect(rules).toEqual([
+			{ toolName: "read", content: undefined, behavior: "allow", source: "cli" },
+			{ toolName: "write", content: undefined, behavior: "deny", source: "cli" },
+		])
+		const verdict = evaluateRules(rules, "write", { path: "/tmp/target.txt" })
+		expect(verdict.decision).toBe("deny")
+		if (verdict.decision !== "deny") throw new Error("Expected CLI file rule to deny write")
+		expect(verdict.rule.source).toBe("cli")
+		expect(evaluateRules(rules, "read", { path: "/tmp/input.txt" }).decision).toBe("allow")
+	})
+
+	it("preserves ordinary source arrays when no cli config file replaces them", () => {
+		const loaded = configWithSources()
+		loaded.config = { ...DEFAULT_CONFIG, allow: ["grep"], deny: ["bash"] }
+		loaded.allowBySource.user = ["read"]
+		loaded.allowBySource.cli = ["write"]
+		loaded.denyBySource = { user: ["write"], project: ["bash(sudo *)"], local: ["bash(git push)"], cli: [] }
+		loaded.paths = { user: "/user/permissions.json", project: "/project/.kimchi/permissions.json" }
+		expect(compileConfigRules(loaded)).toEqual([
+			parseRule("read", "allow", "user"),
+			parseRule("bash(git push)", "deny", "local"),
+			parseRule("bash(sudo *)", "deny", "project"),
+			parseRule("write", "deny", "user"),
+		])
+	})
+})
 
 describe("parseRule", () => {
 	it("parses a bare tool name", () => {
